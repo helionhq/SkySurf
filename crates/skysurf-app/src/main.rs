@@ -1556,12 +1556,22 @@ fn acquire_instance_lock(cfg_path: &Path) -> Result<std::fs::File> {
     }
 }
 
-/// Surfaces a successful save that still needs revocation journal recovery.
-fn report_save_warning(engine: &AgentEngine, res: &Result<SaveOutcome>) {
-    if let Some(msg) = res.as_ref().ok().and_then(SaveOutcome::warning) {
-        warn!(warning = %msg, "Config saved but revocation journal needs recovery");
-        engine.show_error(msg.to_string());
-    }
+/// Surfaces a successful save that still needs revocation journal recovery. The HUD warning is
+/// shown only once no task or confirmation prompt is active, so it never replaces (and strands)
+/// a pending Allow/Cancel prompt or the running task's status.
+fn report_save_warning(engine: &Arc<AgentEngine>, res: &Result<SaveOutcome>) {
+    let Some(msg) = res.as_ref().ok().and_then(SaveOutcome::warning) else {
+        return;
+    };
+    warn!(warning = %msg, "Config saved but revocation journal needs recovery");
+    let msg = msg.to_string();
+    let engine = engine.clone();
+    tokio::spawn(async move {
+        while engine.is_busy() || engine.is_confirming() {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+        engine.show_error(msg);
+    });
 }
 
 fn init_logging() {

@@ -999,6 +999,20 @@ fn confirmation_wraps_and_respects_monitor_width_bound() {
     assert!(!no_fit.confirm_fits_height);
     assert!(no_fit.logical_height > 60);
     assert!(r.render_hud_pill(&tall, 1.5).confirm_fits_height);
+    // A finite zero bound is an explicit limit (not "unconstrained") for wrapped AND short prompts.
+    assert!(
+        !r.render_hud_pill_with_bounds(&tall, 1.5, 520.0, 0.0, 0)
+            .confirm_fits_height
+    );
+    let short = sample_state(HudPhase::Confirming);
+    assert!(
+        !r.render_hud_pill_with_bounds(&short, 1.5, 1600.0, 0.0, 0)
+            .confirm_fits_height
+    );
+    assert!(
+        r.render_hud_pill_with_bounds(&short, 1.5, 1600.0, f32::NAN, 0)
+            .confirm_fits_height
+    );
 
     // Whitespace preservation in wrap_untruncated: double spaces stay intact on same row and
     // render explicitly as whitespace markers across a wrap boundary, distinct from literal `·`.
@@ -1024,10 +1038,17 @@ fn confirmation_wraps_and_respects_monitor_width_bound() {
         "wrapped double space must stay explicitly visible: {wrapped:?}"
     );
     assert!(te.can_render(crate::text::WS_MARKER));
-    // Literal `·` stays literal and literal marker codepoints are escaped, so a rendered marker
-    // always means a real space.
-    let literal = te.wrap_untruncated(crate::text::FontKind::Regular, 14.0, "a·b\u{E000}c", 400.0);
-    assert_eq!(literal, vec!["a·b\u{FFFD}c"]);
+    // Literal `·` stays literal and literal marker codepoints are reversibly escaped, so a
+    // rendered marker always means a real space and literal U+E000 / U+E001 / U+FFFD all differ.
+    let literal = te.wrap_untruncated(
+        crate::text::FontKind::Regular,
+        14.0,
+        "a·b\u{E000}c\u{FFFD}d\u{E001}e",
+        400.0,
+    );
+    assert_eq!(literal, vec!["a·b\u{E001}E000c\u{FFFD}d\u{E001}E001e"]);
+    assert!(!literal[0].contains(crate::text::WS_MARKER));
+    assert!(te.can_render(crate::text::ESCAPE_INTRODUCER));
 }
 
 #[test]

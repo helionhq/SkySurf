@@ -729,10 +729,13 @@
   let cfg = null;
   let dirty = false;
   let draftRev = 0;
-  // True when the user explicitly picked a mode in the segmented control since the last
-  // successful save; sent as `mode_selected` so the server applies it even when it equals the
-  // persisted default (unrelated saves keep the live engine mode).
-  let modeSelectionPending = false;
+  // Draft revision of the latest explicit pick in the mode segmented control, and the highest such
+  // revision a successful save has applied. A request whose captured pick is not yet acknowledged
+  // when it STARTS sends `mode_selected: true`, so the server applies the pick even when it equals
+  // the persisted default (unrelated saves keep the live engine mode) and a queued request still
+  // applies a pick whose own save failed.
+  let modeSelectedRev = 0;
+  let modeAckRev = 0;
   let saveChain = Promise.resolve();
   let stopPending = false;
   let stopAckActionSeq = null;
@@ -757,12 +760,23 @@
     behavior: "Behavior & Safety"
   };
 
-  function toast(msg) {
+  function toast(msg, ms) {
     const el = $("toast");
     el.textContent = msg;
     el.classList.add("show");
     clearTimeout(toast._t);
-    toast._t = setTimeout(() => el.classList.remove("show"), 2600);
+    toast._t = setTimeout(() => el.classList.remove("show"), ms || 2600);
+  }
+
+  // Successful writes can still require revocation-journal recovery before the next startup;
+  // show that distinctly from write failures and keep it on screen longer.
+  function toastWithWarnings(successMsg, warnings) {
+    const list = (Array.isArray(warnings) ? warnings : [warnings]).filter((w) => w);
+    if (!list.length) {
+      if (successMsg) toast(successMsg);
+      return;
+    }
+    toast((successMsg ? successMsg + " Warning: " : "Warning: ") + list.join(" "), 9000);
   }
 
   function setDirty(v) {
@@ -892,6 +906,11 @@
         cfg.providers.decision_providers = cfg.providers.decision_providers.filter((x) => x.id !== p.id);
         if (cfg.providers.active_decision_id === p.id && cfg.providers.decision_providers[0]) {
           cfg.providers.active_decision_id = cfg.providers.decision_providers[0].id;
+          // Falling back to Local Heuristics turns SubQ off (as "Use" does) so save-time
+          // normalization does not recreate a SubQ profile the user just removed.
+          if (cfg.providers.decision_providers[0].kind === "local_only") {
+            cfg.decision.enabled = false;
+          }
         }
         syncLocalActive();
         markDirty();
@@ -1015,8 +1034,8 @@
           <button class="btn sm" data-rev="${esc(d.id)}">Revoke</button>`;
         row.querySelector("button").addEventListener("click", async () => {
           try {
-            await api("DELETE", "/api/v1/pair/devices/" + encodeURIComponent(d.id));
-            toast("Revoked " + d.name);
+            const res = await api("DELETE", "/api/v1/pair/devices/" + encodeURIComponent(d.id));
+            toastWithWarnings("Revoked " + d.name + ".", res && res.warning);
             await refreshPairedDevicesOnly();
             await refreshStatus();
           } catch (e) { toast("Revoke failed: " + e.message); }
@@ -1209,7 +1228,9 @@ curl -X POST http://127.0.0.1:${port}/api/v1/commands \\
       if (!cfg) return;
       if (el.id === "genStartup") {
         api("POST", "/api/v1/window/startup", { enabled: el.checked })
-          .then(() => toast(el.checked ? "Added to Windows startup" : "Removed from Windows startup"))
+          .then((res) => toastWithWarnings(
+            el.checked ? "Added to Windows startup." : "Removed from Windows startup.",
+            res && res.warning))
           .catch((e) => { el.checked = !el.checked; toast("Startup toggle failed: " + e.message); });
         return;
       }
@@ -1224,8 +1245,8 @@ curl -X POST http://127.0.0.1:${port}/api/v1/commands \\
     b.addEventListener("click", () => {
       if (!cfg) return;
       cfg.general.mode = b.dataset.mode;
-      modeSelectionPending = true;
       markDirty();
+      modeSelectedRev = draftRev;
       renderAll();
       saveConfig(true);
     });
@@ -1281,12 +1302,14 @@ curl -X POST http://127.0.0.1:${port}/api/v1/commands \\
     resolveEnabledDecisionProfile();
     const submittedRev = draftRev;
     const payload = JSON.parse(JSON.stringify(cfg));
-    const modeSelected = modeSelectionPending;
-    modeSelectionPending = false;
-    payload.mode_selected = modeSelected;
+    // The pick captured with this draft (never re-captured from later edits).
+    const capturedModeRev = modeSelectedRev;
     const run = async () => {
+      const modeSelected = capturedModeRev > modeAckRev;
+      payload.mode_selected = modeSelected;
       try {
         const res = await api("PUT", "/api/v1/config", payload);
+        if (modeSelected) modeAckRev = Math.max(modeAckRev, capturedModeRev);
         if (draftRev === submittedRev) {
           cfg = res.config;
           setDirty(false);
@@ -1297,13 +1320,14 @@ curl -X POST http://127.0.0.1:${port}/api/v1/commands \\
           renderPairedDevices();
         }
         if (!silent) {
-          toast(res.restart_required
+          toastWithWarnings(res.restart_required
             ? "Saved. Restart Skysurf to apply control server port or startup change."
-            : "Configuration saved and applied");
+            : "Configuration saved and applied.", res.warnings);
+        } else if (res.recovery_warning) {
+          toastWithWarnings("Saved.", res.recovery_warning);
         }
         return true;
       } catch (e) {
-        if (modeSelected) modeSelectionPending = true;
         toast("Save failed: " + e.message);
         return false;
       }
@@ -1524,7 +1548,7 @@ curl -X POST http://127.0.0.1:${port}/api/v1/commands \\
   async function refreshAll() {
     const [cfgRes] = await Promise.all([api("GET", "/api/v1/config"), refreshStatus()]);
     cfg = cfgRes.config;
-    modeSelectionPending = false;
+    modeAckRev = modeSelectedRev;
     $("cfgPathHint").textContent = cfgRes.config_path;
     renderAll();
   }

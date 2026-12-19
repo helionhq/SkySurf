@@ -691,17 +691,36 @@ impl PlatformBackend for WinPlatformBackend {
         let args = args.to_vec();
         // Enforce the shell-disable policy on the RESOLVED launch target inside the worker.
         let deny_interpreters = !self.shared.config.read().safety.allow_shell_tool;
-        tokio::task::spawn_blocking(move || os_actions::open_app(&name, &args, deny_interpreters))
-            .await
-            .map_err(|e| anyhow!("open_app task failed: {e}"))?
+        tokio::task::spawn_blocking(move || {
+            os_actions::open_app(&name, &args, deny_interpreters, None)
+        })
+        .await
+        .map_err(|e| anyhow!("open_app task failed: {e}"))?
     }
 
-    async fn resolve_app_targets(&self, name_or_path: &str) -> Option<Vec<String>> {
+    async fn resolve_app_targets(&self, name_or_path: &str) -> Vec<Option<String>> {
         let name = name_or_path.to_string();
+        // A failed worker yields one unresolvable candidate (fail closed).
         tokio::task::spawn_blocking(move || os_actions::resolve_launch_targets(&name))
             .await
-            .ok()
-            .flatten()
+            .unwrap_or_else(|_| vec![None])
+    }
+
+    async fn open_app_reviewed(
+        &self,
+        name_or_path: &str,
+        args: &[String],
+        reviewed: &[Option<String>],
+    ) -> Result<String> {
+        let name = name_or_path.to_string();
+        let args = args.to_vec();
+        let reviewed = reviewed.to_vec();
+        let deny_interpreters = !self.shared.config.read().safety.allow_shell_tool;
+        tokio::task::spawn_blocking(move || {
+            os_actions::open_app(&name, &args, deny_interpreters, Some(&reviewed))
+        })
+        .await
+        .map_err(|e| anyhow!("open_app task failed: {e}"))?
     }
 
     async fn open_url(&self, url: &str) -> Result<()> {

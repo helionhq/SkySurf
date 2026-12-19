@@ -28,29 +28,27 @@ pub use skysurf_core::is_shell_interpreter_app;
 pub enum LaunchResolution<'a> {
     /// No platform resolution performed: classify the requested name only.
     RequestedNameOnly,
-    /// Every concrete target the launch may run.
-    Targets(&'a [String]),
-    /// The platform could not determine what would run (e.g. an unresolvable shortcut).
-    Unresolvable,
+    /// Every candidate the launch may attempt, in order; `None` = target could not be determined
+    /// (e.g. an unresolvable shortcut).
+    Candidates(&'a [Option<String>]),
 }
 
 impl<'a> LaunchResolution<'a> {
-    pub fn from_targets(targets: Option<&'a [String]>) -> Self {
-        match targets {
-            Some(t) => Self::Targets(t),
-            None => Self::Unresolvable,
+    /// First resolved candidate target that is a shell/script interpreter, if any.
+    pub fn interpreter_target(&self) -> Option<&'a str> {
+        match self {
+            Self::Candidates(c) => c
+                .iter()
+                .flatten()
+                .map(String::as_str)
+                .find(|t| is_shell_interpreter_app(t)),
+            Self::RequestedNameOnly => None,
         }
     }
 
-    /// First resolved target that is a shell/script interpreter, if any.
-    pub fn interpreter_target(&self) -> Option<&'a str> {
-        match self {
-            Self::Targets(t) => t
-                .iter()
-                .map(String::as_str)
-                .find(|t| is_shell_interpreter_app(t)),
-            _ => None,
-        }
+    /// True when some candidate the launch may reach has an undeterminable target.
+    pub fn has_unresolvable(&self) -> bool {
+        matches!(self, Self::Candidates(c) if c.iter().any(Option::is_none))
     }
 }
 
@@ -706,7 +704,7 @@ fn quick_heuristic_risk_with_launch(
                     "Launching shell/script interpreter: {name_or_path}"
                 ));
             }
-            if matches!(launch, LaunchResolution::Unresolvable) {
+            if launch.has_unresolvable() {
                 return LocalRisk::NeedsReview(format!(
                     "Launch target of `{name_or_path}` could not be resolved and classified"
                 ));
@@ -950,19 +948,35 @@ mod tests {
             quick_heuristic_risk(&action, &[], None),
             LocalRisk::AlwaysSafe
         ));
-        let targets = vec!["C:\\Windows\\System32\\cmd.exe".to_string()];
+        let targets = vec![Some("C:\\Windows\\System32\\cmd.exe".to_string())];
         assert!(matches!(
             quick_heuristic_risk_with_launch(
                 &action,
                 &[],
                 None,
-                LaunchResolution::Targets(&targets)
+                LaunchResolution::Candidates(&targets)
             ),
             LocalRisk::NeedsReview(_)
         ));
+        let unresolved = vec![Some("notepad.exe".to_string()), None];
         assert!(matches!(
-            quick_heuristic_risk_with_launch(&action, &[], None, LaunchResolution::Unresolvable),
+            quick_heuristic_risk_with_launch(
+                &action,
+                &[],
+                None,
+                LaunchResolution::Candidates(&unresolved)
+            ),
             LocalRisk::NeedsReview(_)
+        ));
+        let safe = vec![Some("notepad.exe".to_string())];
+        assert!(matches!(
+            quick_heuristic_risk_with_launch(
+                &action,
+                &[],
+                None,
+                LaunchResolution::Candidates(&safe)
+            ),
+            LocalRisk::AlwaysSafe
         ));
         assert!(is_shell_interpreter_app("C:\\Users\\me\\Desktop\\run.bat"));
         assert!(is_shell_interpreter_app("payload.vbs"));

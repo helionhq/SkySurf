@@ -722,7 +722,11 @@ fn plan_layout(
         };
     }
 
-    let max_h_limit = max_logical_height.filter(|mh| mh.is_finite() && *mh > 0.0);
+    // `None` only means unconstrained; any finite bound (including 0, clamped from negatives) is
+    // honored so a zero-height area reports no fit. Non-finite bounds are ignored.
+    let max_h_limit = max_logical_height
+        .filter(|mh| mh.is_finite())
+        .map(|mh| mh.max(0.0));
     let max_w = match monitor_cap {
         Some(cap) => HUD_MAX_WIDTH.min(cap).max(min_w).round(),
         None => HUD_MAX_WIDTH,

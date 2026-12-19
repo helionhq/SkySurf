@@ -109,13 +109,27 @@ pub trait PlatformBackend: Send + Sync {
     /// Launches a Windows app or executable by friendly name or path.
     async fn open_app(&self, name_or_path: &str, args: &[String]) -> Result<String>;
 
-    /// Resolves every concrete target that `open_app(name_or_path, ..)` may launch (for example
-    /// the executable behind a Start-menu shortcut or friendly alias), without launching anything,
-    /// so shell/confirmation policy can be applied to what would actually run. Returns `None` when
-    /// a candidate target cannot be determined. The default treats the requested name as the
-    /// only target (no platform-side name resolution).
-    async fn resolve_app_targets(&self, name_or_path: &str) -> Option<Vec<String>> {
-        Some(vec![name_or_path.trim().to_string()])
+    /// Resolves, IN LAUNCH ORDER, every candidate that `open_app(name_or_path, ..)` may attempt
+    /// (for example the executable behind a Start-menu shortcut or friendly alias), without
+    /// launching anything, so shell/confirmation policy can be applied to what would actually run.
+    /// Each entry is `Some(target)` or `None` when that candidate's target cannot be determined.
+    /// The default treats the requested name as the only candidate (no platform-side resolution).
+    async fn resolve_app_targets(&self, name_or_path: &str) -> Vec<Option<String>> {
+        vec![Some(name_or_path.trim().to_string())]
+    }
+
+    /// Launches like [`Self::open_app`], but ONLY if the platform's current candidate list still
+    /// equals `reviewed` (the list [`Self::resolve_app_targets`] returned when safety policy was
+    /// applied). If a candidate's target changed in between, the launch is refused so the caller
+    /// can re-authorize. The default has no platform-side resolution and simply launches.
+    async fn open_app_reviewed(
+        &self,
+        name_or_path: &str,
+        args: &[String],
+        reviewed: &[Option<String>],
+    ) -> Result<String> {
+        let _ = reviewed;
+        self.open_app(name_or_path, args).await
     }
 
     /// Opens a URL in the system default browser.

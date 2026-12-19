@@ -481,8 +481,14 @@ fn url_shortcut_target(path: &Path) -> Option<String> {
         .find_map(|l| l.strip_prefix("URL=").or_else(|| l.strip_prefix("url=")))?
         .trim()
         .to_string();
-    if url.len() >= 5 && url[..5].eq_ignore_ascii_case("file:") {
-        return Some(url[5..].trim_start_matches('/').replace('/', "\\"));
+    // Boundary-safe prefix check: `get` returns `None` instead of panicking when byte 5 falls
+    // inside a multi-byte character (such a value cannot start with ASCII `file:` anyway).
+    if let Some(rest) = url
+        .get(..5)
+        .filter(|p| p.eq_ignore_ascii_case("file:"))
+        .and_then(|_| url.get(5..))
+    {
+        return Some(rest.trim_start_matches('/').replace('/', "\\"));
     }
     (!url.is_empty()).then_some(url)
 }
@@ -584,11 +590,12 @@ fn launch_candidates(name: &str) -> Vec<LaunchCandidate> {
     out
 }
 
-/// Every concrete target `open_app(name_or_path, ..)` may run, or `None` if any is unresolvable.
-pub fn resolve_launch_targets(name_or_path: &str) -> Option<Vec<String>> {
+/// Every candidate `open_app(name_or_path, ..)` may attempt, in launch order, with its resolved
+/// target (`None` = unresolvable).
+pub fn resolve_launch_targets(name_or_path: &str) -> Vec<Option<String>> {
     let name = name_or_path.trim().trim_matches('"');
     if name.is_empty() {
-        return Some(Vec::new());
+        return Vec::new();
     }
     launch_candidates(name)
         .into_iter()
@@ -598,9 +605,16 @@ pub fn resolve_launch_targets(name_or_path: &str) -> Option<Vec<String>> {
 
 /// Launches an application by friendly name, Start-menu shortcut, executable name or path.
 /// When `deny_interpreters` is set (`safety.allow_shell_tool = false`), refuses any candidate
-/// whose RESOLVED target is a shell/script interpreter or cannot be resolved, instead of
-/// trusting the requested name.
-pub fn open_app(name_or_path: &str, args: &[String], deny_interpreters: bool) -> Result<String> {
+/// the launch actually reaches whose RESOLVED target is a shell/script interpreter or cannot be
+/// resolved, instead of trusting the requested name. When `reviewed` is supplied (the candidate
+/// list the safety decision was made on), the launch is refused if the candidates resolve
+/// differently now (e.g. a shortcut was retargeted after review).
+pub fn open_app(
+    name_or_path: &str,
+    args: &[String],
+    deny_interpreters: bool,
+    reviewed: Option<&[Option<String>]>,
+) -> Result<String> {
     let name = name_or_path.trim().trim_matches('"');
     if name.is_empty() {
         bail!("open_app: empty application name");
@@ -608,8 +622,18 @@ pub fn open_app(name_or_path: &str, args: &[String], deny_interpreters: bool) ->
     let params = join_args(args);
     let params = Some(params.as_str());
 
+    let candidates = launch_candidates(name);
+    if let Some(reviewed) = reviewed {
+        let current: Vec<&Option<String>> = candidates.iter().map(|c| &c.effective).collect();
+        if current.len() != reviewed.len() || current.iter().zip(reviewed).any(|(a, b)| *a != b) {
+            bail!(
+                "Refusing to launch '{name}': its launch target(s) changed after the safety review; re-run the request to re-authorize"
+            );
+        }
+    }
+
     let mut last_err = None;
-    for c in launch_candidates(name) {
+    for c in candidates {
         if deny_interpreters {
             match &c.effective {
                 None => bail!(

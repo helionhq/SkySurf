@@ -24,10 +24,14 @@ pub const ELLIPSIS: char = '…';
 /// Private-use codepoint emitted by [`TextEngine::wrap_untruncated`] for each significant space
 /// that a line break would otherwise hide. It renders as a synthesized open-box `␣` glyph, so it
 /// can never be confused with a literal `·` (or any other character) in the source text; literal
-/// occurrences of this codepoint in the input are escaped to [`LITERAL_MARKER_ESCAPE`].
+/// occurrences of this codepoint in the input are reversibly escaped (see [`ESCAPE_INTRODUCER`]).
 pub const WS_MARKER: char = '\u{E000}';
-/// Replacement for literal [`WS_MARKER`] codepoints found in text passed to `wrap_untruncated`.
-pub const LITERAL_MARKER_ESCAPE: char = '\u{FFFD}';
+/// Private-use codepoint that `wrap_untruncated` emits ONLY to introduce an escape: a literal
+/// [`WS_MARKER`] in the input becomes `ESCAPE_INTRODUCER` + `E000`, and a literal
+/// `ESCAPE_INTRODUCER` becomes `ESCAPE_INTRODUCER` + `E001`. Because every literal introducer is
+/// itself escaped, the output is reversible and literal U+E000, U+E001 and U+FFFD all stay
+/// distinguishable. It renders as a synthesized slashed box.
+pub const ESCAPE_INTRODUCER: char = '\u{E001}';
 
 /// Duration of one shimmer sweep across status text.
 pub const SHIMMER_PERIOD_MS: u64 = 1700;
@@ -155,9 +159,9 @@ impl TextEngine {
         // Rasterize outside the lock so concurrent renderers do not serialize on it.
         let size = key.1 as f32 / 10.0;
         let f = fonts();
-        // The whitespace marker is ALWAYS synthesized, even if an embedded font maps that
-        // private-use codepoint, so it keeps its unmistakable `␣` shape.
-        let marker = if ch == WS_MARKER {
+        // The whitespace marker and escape introducer are ALWAYS synthesized, even if an embedded
+        // font maps those private-use codepoints, so they keep their unmistakable shapes.
+        let marker = if ch == WS_MARKER || ch == ESCAPE_INTRODUCER {
             synthesize(ch, size, kind == FontKind::Bold)
         } else {
             None
@@ -382,7 +386,8 @@ impl TextEngine {
     /// Wraps `text` into lines each no wider than `max_w` WITHOUT truncating or dropping any
     /// characters, preserving significant whitespace (repeated spaces, leading/trailing spaces,
     /// and spaces at line-break boundaries rendered explicitly with [`WS_MARKER`] (drawn as `␣`)
-    /// when a wrap would otherwise hide them; literal marker codepoints are escaped). Long tokens like file paths split cleanly across lines.
+    /// when a wrap would otherwise hide them; literal marker/introducer codepoints are reversibly
+    /// escaped via [`ESCAPE_INTRODUCER`]). Long tokens like file paths split cleanly across lines.
     /// Used for security confirmation prompts so every argument remains readable before approval.
     pub fn wrap_untruncated(&self, kind: FontKind, px: f32, text: &str, max_w: f32) -> Vec<String> {
         let mut lines: Vec<String> = Vec::new();
@@ -402,14 +407,21 @@ impl TextEngine {
 
         let paragraphs: Vec<&str> = text.split('\n').collect();
         for (p_idx, para) in paragraphs.iter().enumerate() {
-            let clean: String = para
-                .chars()
-                .map(|c| match c {
-                    '\t' => ' ',
-                    WS_MARKER => LITERAL_MARKER_ESCAPE,
-                    c => sanitize(c),
-                })
-                .collect();
+            let mut clean = String::with_capacity(para.len());
+            for c in para.chars() {
+                match c {
+                    '\t' => clean.push(' '),
+                    WS_MARKER => {
+                        clean.push(ESCAPE_INTRODUCER);
+                        clean.push_str("E000");
+                    }
+                    ESCAPE_INTRODUCER => {
+                        clean.push(ESCAPE_INTRODUCER);
+                        clean.push_str("E001");
+                    }
+                    c => clean.push(sanitize(c)),
+                }
+            }
             if clean.is_empty() {
                 if p_idx + 1 < paragraphs.len() || !lines.is_empty() {
                     lines.push(String::new());
@@ -743,7 +755,10 @@ impl TextEngine {
 }
 
 fn is_synthesized(ch: char) -> bool {
-    matches!(ch, '↵' | '⏎' | '✓' | '✔' | '✅' | WS_MARKER)
+    matches!(
+        ch,
+        '↵' | '⏎' | '✓' | '✔' | '✅' | WS_MARKER | ESCAPE_INTRODUCER
+    )
 }
 
 /// Vector-rasterizes symbols that none of the embedded fonts contain (return key, check mark),
@@ -765,6 +780,16 @@ fn synthesize(ch: char, px: f32, bold: bool) -> Option<Glyph> {
             pb.line_to(m, h - m);
             pb.line_to(w - m, h - m);
             pb.line_to(w - m, h * 0.45);
+        }
+        ESCAPE_INTRODUCER => {
+            // Slashed box: unlike `␣`, the replacement box (no slash) and any punctuation.
+            pb.move_to(m, m);
+            pb.line_to(w - m, m);
+            pb.line_to(w - m, h - m);
+            pb.line_to(m, h - m);
+            pb.close();
+            pb.move_to(m, h - m);
+            pb.line_to(w - m, m);
         }
         '↵' | '⏎' => {
             let hs = (h * 0.30).max(1.5);

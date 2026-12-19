@@ -1051,6 +1051,9 @@ async fn handle_put_config(
         &json!({
             "ok": true,
             "restart_required": restart_required,
+            // `recovery_warning` is the post-write revocation-journal recovery notice alone, so
+            // clients can surface it even for silent saves; `warnings` also lists it.
+            "recovery_warning": save_warning.clone(),
             "warnings": runtime_report.warnings.iter().cloned().chain(save_warning).collect::<Vec<_>>(),
             "config": masked_config_json(&incoming, &last_seen),
         }),
@@ -1554,12 +1557,27 @@ async fn handle_toggle_startup(
     .await
 }
 
+/// Sleeps until the epoch-ms `deadline` (forever when `None`).
+async fn sleep_until_epoch_ms(deadline: Option<u64>) {
+    match deadline {
+        Some(dl) => {
+            tokio::time::sleep(Duration::from_millis(dl.saturating_sub(now_epoch_ms()))).await
+        }
+        None => std::future::pending::<()>().await,
+    }
+}
+
+/// Writes `bytes`, abandoning the write (returning `false`) on shutdown, revocation, or when the
+/// URL-token `deadline_ms` passes, even if the peer has stalled and the write never returns.
 async fn write_sse_interruptible(
     stream: &mut TcpStream,
     bytes: &[u8],
     state: &ControlState,
     principal: &AuthPrincipal,
+    deadline_ms: Option<u64>,
 ) -> bool {
+    let expiry = sleep_until_epoch_ms(deadline_ms);
+    tokio::pin!(expiry);
     let mut offset = 0usize;
     while offset < bytes.len() {
         let shutdown_notified = state.shutdown.notified();
@@ -1574,6 +1592,7 @@ async fn write_sse_interruptible(
         tokio::select! {
             biased;
             _ = &mut shutdown_notified => return false,
+            _ = &mut expiry => return false,
             _ = &mut rev_notified => {
                 if !is_principal_authorized(principal, state) {
                     return false;
@@ -1598,21 +1617,14 @@ async fn handle_sse(
         return write_json(stream, 401, &json!({"error": "Device access revoked"})).await;
     }
     let header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\nX-Content-Type-Options: nosniff\r\n\r\n";
-    if !write_sse_interruptible(stream, header.as_bytes(), state, principal).await {
+    if !write_sse_interruptible(stream, header.as_bytes(), state, principal, deadline_ms).await {
         return Ok(());
     }
     let mut last_payload = String::new();
     let mut ticker = tokio::time::interval(Duration::from_millis(450));
     // URL-token streams end when the token expires, independent of how long the client stays
     // connected; header-authenticated streams have no deadline.
-    let expiry = async {
-        match deadline_ms {
-            Some(dl) => {
-                tokio::time::sleep(Duration::from_millis(dl.saturating_sub(now_epoch_ms()))).await
-            }
-            None => std::future::pending::<()>().await,
-        }
-    };
+    let expiry = sleep_until_epoch_ms(deadline_ms);
     tokio::pin!(expiry);
     loop {
         tokio::select! {
@@ -1646,11 +1658,21 @@ async fn handle_sse(
                 .to_string();
                 if payload != last_payload {
                     let msg = format!("data: {payload}\n\n");
-                    if !write_sse_interruptible(stream, msg.as_bytes(), state, principal).await {
+                    if !write_sse_interruptible(stream, msg.as_bytes(), state, principal, deadline_ms)
+                        .await
+                    {
                         break;
                     }
                     last_payload = payload;
-                } else if !write_sse_interruptible(stream, b": keepalive\n\n", state, principal).await {
+                } else if !write_sse_interruptible(
+                    stream,
+                    b": keepalive\n\n",
+                    state,
+                    principal,
+                    deadline_ms,
+                )
+                .await
+                {
                     break;
                 }
             }

@@ -95,11 +95,14 @@ enum ConfirmResult {
     NonInteractive(String),
 }
 
-/// Returns why an `OpenApp` must be blocked under `safety.allow_shell_tool = false`, judging the
-/// requested name AND every platform-resolved target (fail closed when unresolvable).
+/// Returns why an `OpenApp` must be blocked up front under `safety.allow_shell_tool = false`,
+/// judging the requested name and the FIRST platform-resolved candidate (which every launch
+/// attempts; fail closed when it is unresolvable). Later fallback candidates are only attempted
+/// if earlier ones fail, so the platform applies the same policy to each of them at the moment
+/// a launch actually reaches it.
 fn open_app_shell_block_reason(
     name_or_path: &str,
-    resolved: Option<&[String]>,
+    candidates: &[Option<String>],
     cfg: &Config,
 ) -> Option<String> {
     if cfg.safety.allow_shell_tool {
@@ -110,15 +113,14 @@ fn open_app_shell_block_reason(
             "launching shell/interpreter `{name_or_path}` is disabled (safety.allow_shell_tool = false)"
         ));
     }
-    match resolved {
+    match candidates.first()? {
         None => Some(format!(
             "the launch target of `{name_or_path}` could not be verified while shell/interpreter launches are disabled (safety.allow_shell_tool = false)"
         )),
-        Some(targets) => targets.iter().find(|t| is_shell_interpreter_app(t)).map(|t| {
-            format!(
-                "`{name_or_path}` resolves to shell/interpreter `{t}`, which is disabled (safety.allow_shell_tool = false)"
-            )
-        }),
+        Some(t) if is_shell_interpreter_app(t) => Some(format!(
+            "`{name_or_path}` resolves to shell/interpreter `{t}`, which is disabled (safety.allow_shell_tool = false)"
+        )),
+        Some(_) => None,
     }
 }
 
@@ -1173,11 +1175,23 @@ impl AgentEngine {
                 tier_label,
                 ..
             } => {
+                let stopped = || TaskResult {
+                    completed: false,
+                    cancelled: true,
+                    summary: "Stopped".to_string(),
+                    steps_taken: 0,
+                    tier_used: tier_label.to_string(),
+                    elapsed_ms: task_started.elapsed().as_millis() as u64,
+                };
                 let launch_targets = match &action {
                     AgentAction::OpenApp { name_or_path, .. } => {
-                        let resolved = self.backend.resolve_app_targets(name_or_path).await;
-                        if let Some(msg) =
-                            open_app_shell_block_reason(name_or_path, resolved.as_deref(), cfg)
+                        // Cancellation-aware: Stop must not wait on (possibly slow) shortcut
+                        // resolution while this run holds run serialization.
+                        let resolved = tokio::select! {
+                            _ = cancel.cancelled() => return Ok(stopped()),
+                            r = self.backend.resolve_app_targets(name_or_path) => r,
+                        };
+                        if let Some(msg) = open_app_shell_block_reason(name_or_path, &resolved, cfg)
                         {
                             return Err(anyhow!("{msg}"));
                         }
@@ -1186,10 +1200,11 @@ impl AgentEngine {
                     _ => None,
                 };
                 let launch = match &launch_targets {
-                    Some(resolved) => LaunchResolution::from_targets(resolved.as_deref()),
+                    Some(resolved) => LaunchResolution::Candidates(resolved),
                     None => LaunchResolution::RequestedNameOnly,
                 };
-                self.set_hud(|h| {
+                // Publish Acting only while this run still owns the active slot.
+                if !self.set_hud_if_owner(run_id, &cancel, |h| {
                     h.phase = HudPhase::Acting;
                     h.step = 1;
                     h.headline = action.hud_label();
@@ -1201,7 +1216,9 @@ impl AgentEngine {
                         elapsed_ms: None,
                         ok: None,
                     });
-                });
+                }) {
+                    return Ok(stopped());
+                }
 
                 let verdict = tokio::select! {
                     _ = cancel.cancelled() => {
@@ -1254,7 +1271,14 @@ impl AgentEngine {
                 }
 
                 let outcome = self
-                    .execute_single_action(run_id, &cancel, &action, active_mode, cfg)
+                    .execute_single_action(
+                        run_id,
+                        &cancel,
+                        &action,
+                        active_mode,
+                        cfg,
+                        launch_targets.as_deref(),
+                    )
                     .await;
                 if cancel.is_cancelled() && !outcome.ok {
                     return Ok(TaskResult {
@@ -1692,9 +1716,20 @@ impl AgentEngine {
                 // applied to the platform-RESOLVED target(s) (Start-menu shortcuts / aliases).
                 let launch_targets = match &action {
                     AgentAction::OpenApp { name_or_path, .. } => {
-                        let resolved = self.backend.resolve_app_targets(name_or_path).await;
-                        if let Some(msg) =
-                            open_app_shell_block_reason(name_or_path, resolved.as_deref(), cfg)
+                        let resolved = tokio::select! {
+                            _ = cancel.cancelled() => {
+                                return Ok(TaskResult {
+                                    completed: false,
+                                    cancelled: true,
+                                    summary: "Stopped".to_string(),
+                                    steps_taken,
+                                    tier_used: model_used,
+                                    elapsed_ms: task_started.elapsed().as_millis() as u64,
+                                });
+                            }
+                            r = self.backend.resolve_app_targets(name_or_path) => r,
+                        };
+                        if let Some(msg) = open_app_shell_block_reason(name_or_path, &resolved, cfg)
                         {
                             session.push_tool_result(
                                 &tc.id,
@@ -1709,9 +1744,10 @@ impl AgentEngine {
                     _ => None,
                 };
 
-                // Update HUD live with EVERY tool call (without mutating desktop-wide mode)
+                // Update HUD live with EVERY tool call (without mutating desktop-wide mode), but
+                // only while this run still owns the active slot.
                 let label = action.hud_label();
-                self.set_hud(|h| {
+                if !self.set_hud_if_owner(run_id, &cancel, |h| {
                     h.phase = HudPhase::Acting;
                     h.step = step;
                     h.headline = label.clone();
@@ -1731,7 +1767,16 @@ impl AgentEngine {
                         ok: None,
                     });
                     h.task_elapsed_ms = task_started.elapsed().as_millis() as u64;
-                });
+                }) {
+                    return Ok(TaskResult {
+                        completed: false,
+                        cancelled: true,
+                        summary: "Stopped".to_string(),
+                        steps_taken,
+                        tier_used: model_used,
+                        elapsed_ms: task_started.elapsed().as_millis() as u64,
+                    });
+                }
 
                 // Handle `read_screen` directly so tool success/failure matches actual capture result.
                 // Retain each successful explicit read in call order and defer injecting user
@@ -1944,7 +1989,7 @@ impl AgentEngine {
                             cfg,
                             subq,
                             match &launch_targets {
-                                Some(resolved) => LaunchResolution::from_targets(resolved.as_deref()),
+                                Some(resolved) => LaunchResolution::Candidates(resolved),
                                 None => LaunchResolution::RequestedNameOnly,
                             },
                         ) => v
@@ -1984,7 +2029,14 @@ impl AgentEngine {
                 }
 
                 let outcome = self
-                    .execute_single_action(run_id, &cancel, &action, effective_mode, cfg)
+                    .execute_single_action(
+                        run_id,
+                        &cancel,
+                        &action,
+                        effective_mode,
+                        cfg,
+                        launch_targets.as_deref(),
+                    )
                     .await;
                 if cancel.is_cancelled() && !outcome.ok {
                     return Ok(TaskResult {
@@ -2229,6 +2281,11 @@ impl AgentEngine {
             } else if !pending_read_screen_obs.is_empty() {
                 // All tool results for this assistant turn have been pushed; now attach every
                 // deferred `read_screen` visual observation in call order as a trailing user message.
+                // The next batch plans from these reads, so its monitor guard must compare against
+                // the monitor the latest read represents (this batch's guard already ran).
+                if let Some((snap, _)) = pending_read_screen_obs.last() {
+                    observed_monitor_bounds = snap.monitor.bounds;
+                }
                 session.push_screen_observations(&pending_read_screen_obs);
             }
         }
@@ -2487,6 +2544,7 @@ impl AgentEngine {
         action: &AgentAction,
         mode: AgentMode,
         cfg: &Config,
+        reviewed_launch: Option<&[Option<String>]>,
     ) -> ActionOutcome {
         // Synchronize native action admission with `interrupt_task` / `cancel_runs_for_device`
         // under `run_state`: if Stop won, skip backend dispatch; if admission wins, `in_flight_actions`
@@ -2640,7 +2698,16 @@ impl AgentEngine {
                         elapsed(),
                     );
                 }
-                match self.backend.open_app(name_or_path, args).await {
+                // Bind the launch to the candidate targets the safety decision was made on.
+                let launched = match reviewed_launch {
+                    Some(reviewed) => {
+                        self.backend
+                            .open_app_reviewed(name_or_path, args, reviewed)
+                            .await
+                    }
+                    None => self.backend.open_app(name_or_path, args).await,
+                };
+                match launched {
                     Ok(msg) => ActionOutcome::success(msg, elapsed()),
                     Err(e) => ActionOutcome::failure(format!("Open app failed: {e}"), elapsed()),
                 }
@@ -2782,6 +2849,30 @@ impl AgentEngine {
         }
     }
 
+    /// Applies `f` to the HUD only if `run_id` still owns `run_state.active` and is not cancelled
+    /// (checked under the `run_state` lock, then `hud`, matching the confirmation prompt's order).
+    /// Returns `false` without touching the HUD when ownership was lost.
+    fn set_hud_if_owner(
+        &self,
+        run_id: u64,
+        cancel: &CancellationToken,
+        f: impl FnOnce(&mut HudState),
+    ) -> bool {
+        let snapshot = {
+            let rs = self.run_state.lock();
+            if cancel.is_cancelled() || rs.active.as_ref().map(|r| r.run_id) != Some(run_id) {
+                return false;
+            }
+            let mut h = self.hud.lock();
+            f(&mut h);
+            h.revision = h.revision.wrapping_add(1).max(1);
+            h.tick_ms = self.started_instant.elapsed().as_millis() as u64;
+            h.clone()
+        };
+        self.backend.update_hud(snapshot);
+        true
+    }
+
     fn set_hud(&self, f: impl FnOnce(&mut HudState)) {
         let snapshot = {
             let mut h = self.hud.lock();
@@ -2878,13 +2969,19 @@ mod tests {
     fn open_app_shell_block_applies_to_resolved_targets() {
         let mut cfg = Config::default();
         cfg.safety.allow_shell_tool = false;
-        let ps = vec!["C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe".to_string()];
-        assert!(open_app_shell_block_reason("My Tools", Some(&ps), &cfg).is_some());
-        assert!(open_app_shell_block_reason("My Tools", None, &cfg).is_some());
-        let np = vec!["notepad.exe".to_string()];
-        assert!(open_app_shell_block_reason("notepad", Some(&np), &cfg).is_none());
+        let ps = vec![Some(
+            "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe".to_string(),
+        )];
+        assert!(open_app_shell_block_reason("My Tools", &ps, &cfg).is_some());
+        assert!(open_app_shell_block_reason("My Tools", &[None], &cfg).is_some());
+        let np = vec![Some("notepad.exe".to_string())];
+        assert!(open_app_shell_block_reason("notepad", &np, &cfg).is_none());
+        // A verified first candidate proceeds; an unresolved or interpreter FALLBACK is refused
+        // by the platform only if the launch actually reaches it.
+        let np_then_unresolved = vec![Some("notepad.exe".to_string()), None];
+        assert!(open_app_shell_block_reason("notepad", &np_then_unresolved, &cfg).is_none());
         cfg.safety.allow_shell_tool = true;
-        assert!(open_app_shell_block_reason("My Tools", Some(&ps), &cfg).is_none());
+        assert!(open_app_shell_block_reason("My Tools", &ps, &cfg).is_none());
     }
 
     #[tokio::test]
@@ -3099,6 +3196,7 @@ mod tests {
                 },
                 AgentMode::Drive,
                 &cfg,
+                None,
             )
             .await;
         engine.run_state.lock().active = None;
