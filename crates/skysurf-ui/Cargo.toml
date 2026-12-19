@@ -1,0 +1,14 @@
+[package]
+name = "skysurf-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Skysurf pure-Rust zero-WebView 2D renderer: HUD pill, agent cursor, overlay annotations, tray icons"
+
+[dependencies]
+skysurf-core.workspace = true
+fontdue.workspace = true
+image.workspace = true
+parking_lot.workspace = true
+tiny-skia.workspace = true
+tracing.workspace = true

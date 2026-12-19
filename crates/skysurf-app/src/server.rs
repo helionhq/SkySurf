@@ -1,0 +1,1260 @@
+//! Lightweight embedded HTTP/1.1 + SSE control server powering:
+//! 1. The Skysurf App UI (Control Center for API keys, multi-provider switching,
+//!    AssemblyAI custom dictionary terms, hotkeys, and device pairing).
+//! 2. Future multi-device / mobile companion control (`POST /api/v1/commands`,
+//!    `POST /api/v1/stop`, `GET /api/v1/status`, `POST /api/v1/pair/exchange`).
+//!
+//! Security model:
+//! - Binds `127.0.0.1` by default (loopback only). Binds `0.0.0.0` only when the
+//!   user explicitly turns on LAN Remote Control in the App UI.
+//! - Local App UI authenticates with a per-launch 256-bit Bearer token.
+//! - Paired mobile/remote devices authenticate with individually revocable 256-bit
+//!   Bearer tokens stored only as SHA-256 hashes in `config.toml`.
+//! - Paired devices can inspect status, run commands, and trigger emergency stop,
+//!   but cannot read/modify desktop API keys or manage pairing.
+
+use anyhow::{Context, Result};
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use skysurf_agent::AgentEngine;
+use skysurf_ai::{ExperientialClient, SubqClient};
+use skysurf_core::{
+    constant_time_eq, generate_bearer_token, is_masked_placeholder, mask_secret, now_epoch_ms,
+    sanitize_keyterms, sha256_hex, AgentMode, Config, PairedDevice,
+};
+use std::collections::{HashMap, VecDeque};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Notify;
+use tracing::{debug, info, warn};
+
+const APP_HTML: &str = include_str!("../ui/index.html");
+const MAX_HEADER_BYTES: usize = 16 * 1024;
+const MAX_BODY_BYTES: usize = 512 * 1024;
+const PAIR_CODE_TTL_MS: u64 = 5 * 60 * 1000;
+const MAX_PAIR_FAILURES: u32 = 5;
+const MAX_HISTORY_ITEMS: usize = 30;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct HistoryEntry {
+    pub id: String,
+    pub timestamp_ms: u64,
+    pub source: String,
+    pub command: String,
+    pub summary: String,
+    pub tier_used: String,
+    pub elapsed_ms: u64,
+    pub ok: bool,
+}
+
+#[derive(Debug, Clone)]
+struct PendingPair {
+    code: String,
+    expires_at_ms: u64,
+    failed_attempts: u32,
+}
+
+/// Callback hooks allowing the control server to synchronize config & startup with the native shell.
+pub trait ControlHooks: Send + Sync {
+    fn on_config_saved(&self, cfg: &Config);
+    fn set_startup_enabled(&self, enabled: bool) -> Result<()>;
+    fn is_startup_enabled(&self) -> bool;
+}
+
+pub struct ControlState {
+    pub engine: Arc<AgentEngine>,
+    pub cfg_path: PathBuf,
+    pub local_token: String,
+    pub hooks: Arc<dyn ControlHooks>,
+    history: Mutex<VecDeque<HistoryEntry>>,
+    pending_pair: Mutex<Option<PendingPair>>,
+    device_last_seen: Mutex<HashMap<String, u64>>,
+    bind_addr: Mutex<SocketAddr>,
+    shutdown: Notify,
+}
+
+impl ControlState {
+    pub fn new(engine: Arc<AgentEngine>, cfg_path: PathBuf, hooks: Arc<dyn ControlHooks>) -> Self {
+        Self {
+            engine,
+            cfg_path,
+            local_token: generate_bearer_token("sks_"),
+            hooks,
+            history: Mutex::new(VecDeque::with_capacity(MAX_HISTORY_ITEMS)),
+            pending_pair: Mutex::new(None),
+            device_last_seen: Mutex::new(HashMap::new()),
+            bind_addr: Mutex::new(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)),
+            shutdown: Notify::new(),
+        }
+    }
+
+    pub fn record_history(&self, entry: HistoryEntry) {
+        let mut h = self.history.lock();
+        if h.len() >= MAX_HISTORY_ITEMS {
+            h.pop_back();
+        }
+        h.push_front(entry);
+    }
+
+    pub fn history_snapshot(&self) -> Vec<HistoryEntry> {
+        self.history.lock().iter().cloned().collect()
+    }
+
+    pub fn bound_addr(&self) -> SocketAddr {
+        *self.bind_addr.lock()
+    }
+
+    pub fn local_app_url(&self) -> String {
+        let port = self.bound_addr().port();
+        format!("http://127.0.0.1:{port}/?token={}", self.local_token)
+    }
+}
+
+pub struct ControlServerHandle {
+    pub state: Arc<ControlState>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl ControlServerHandle {
+    pub fn app_url(&self) -> String {
+        self.state.local_app_url()
+    }
+
+    pub fn shutdown(&self) {
+        self.state.shutdown.notify_waiters();
+        self.task.abort();
+    }
+}
+
+/// Starts the embedded HTTP/1.1 + SSE control server.
+/// If `bind_lan` is true, listens on `0.0.0.0:<port>`; otherwise listens on `127.0.0.1:<port>`
+/// (falling back to an ephemeral localhost port `0` if the configured port is busy for local UI).
+pub async fn start_control_server(
+    state: Arc<ControlState>,
+    bind_lan: bool,
+    preferred_port: u16,
+) -> Result<ControlServerHandle> {
+    let ip = if bind_lan {
+        IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+    } else {
+        IpAddr::V4(Ipv4Addr::LOCALHOST)
+    };
+    let listener = match TcpListener::bind(SocketAddr::new(ip, preferred_port)).await {
+        Ok(l) => l,
+        Err(err) if !bind_lan && preferred_port != 0 => {
+            warn!(port = preferred_port, error = %err, "Preferred port busy; binding ephemeral localhost port");
+            TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+                .await
+                .context("Failed to bind local Skysurf control server")?
+        }
+        Err(err) => {
+            return Err(err).with_context(|| {
+                format!("Failed to bind Skysurf control server on {ip}:{preferred_port}")
+            });
+        }
+    };
+    let addr = listener.local_addr()?;
+    *state.bind_addr.lock() = addr;
+    info!(%addr, lan = bind_lan, "Skysurf control server listening");
+
+    let srv_state = state.clone();
+    let task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = srv_state.shutdown.notified() => break,
+                accepted = listener.accept() => match accepted {
+                    Ok((stream, peer)) => {
+                        let st = srv_state.clone();
+                        tokio::spawn(async move {
+                            if let Err(e) = handle_connection(stream, peer, st).await {
+                                debug!(%peer, error = %e, "Control server connection closed");
+                            }
+                        });
+                    }
+                    Err(e) => {
+                        warn!(error = %e, "Control server accept error");
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                }
+            }
+        }
+    });
+
+    Ok(ControlServerHandle { state, task })
+}
+
+#[derive(Debug)]
+struct HttpRequest {
+    method: String,
+    path: String,
+    query: String,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+impl HttpRequest {
+    fn header(&self, name: &str) -> Option<&str> {
+        let target = name.to_ascii_lowercase();
+        self.headers
+            .iter()
+            .find(|(k, _)| k == &target)
+            .map(|(_, v)| v.as_str())
+    }
+
+    fn bearer_token(&self) -> Option<&str> {
+        if let Some(auth) = self.header("authorization") {
+            if let Some(tok) = auth
+                .strip_prefix("Bearer ")
+                .or_else(|| auth.strip_prefix("bearer "))
+            {
+                let trimmed = tok.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed);
+                }
+            }
+        }
+        // EventSource (SSE) cannot set custom Authorization headers; accept `?token=` for SSE only.
+        for pair in self.query.split('&') {
+            if let Some((k, v)) = pair.split_once('=') {
+                if k == "token" && !v.is_empty() {
+                    return Some(v);
+                }
+            }
+        }
+        None
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AuthPrincipal {
+    LocalAdmin,
+    PairedDevice { id: String, name: String },
+}
+
+async fn read_http_request(stream: &mut TcpStream) -> Result<Option<HttpRequest>> {
+    let mut buf = Vec::with_capacity(4096);
+    let mut tmp = [0u8; 4096];
+    let header_end = loop {
+        let n = tokio::time::timeout(Duration::from_secs(10), stream.read(&mut tmp))
+            .await
+            .context("request read timeout")??;
+        if n == 0 {
+            return Ok(None);
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if let Some(pos) = find_subsequence(&buf, b"\r\n\r\n") {
+            break pos + 4;
+        }
+        if buf.len() > MAX_HEADER_BYTES {
+            anyhow::bail!("HTTP headers too large");
+        }
+    };
+
+    let head_str = std::str::from_utf8(&buf[..header_end]).context("invalid UTF-8 HTTP headers")?;
+    let mut lines = head_str.lines();
+    let request_line = lines.next().context("missing HTTP request line")?;
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().context("missing method")?.to_string();
+    let raw_target = parts.next().context("missing target")?;
+    let (path, query) = match raw_target.split_once('?') {
+        Some((p, q)) => (p.to_string(), q.to_string()),
+        None => (raw_target.to_string(), String::new()),
+    };
+
+    let mut headers = Vec::new();
+    let mut content_length = 0usize;
+    for line in lines {
+        if line.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim().to_string();
+            if key == "content-length" {
+                content_length = val.parse::<usize>().unwrap_or(0);
+            }
+            headers.push((key, val));
+        }
+    }
+
+    if content_length > MAX_BODY_BYTES {
+        anyhow::bail!("request body exceeds limit");
+    }
+
+    let mut body = buf[header_end..].to_vec();
+    while body.len() < content_length {
+        let n = tokio::time::timeout(Duration::from_secs(10), stream.read(&mut tmp))
+            .await
+            .context("body read timeout")??;
+        if n == 0 {
+            break;
+        }
+        body.extend_from_slice(&tmp[..n]);
+        if body.len() > MAX_BODY_BYTES {
+            anyhow::bail!("request body exceeds limit");
+        }
+    }
+    body.truncate(content_length);
+
+    Ok(Some(HttpRequest {
+        method,
+        path,
+        query,
+        headers,
+        body,
+    }))
+}
+
+fn find_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+async fn handle_connection(
+    mut stream: TcpStream,
+    peer: SocketAddr,
+    state: Arc<ControlState>,
+) -> Result<()> {
+    let Some(req) = read_http_request(&mut stream).await? else {
+        return Ok(());
+    };
+
+    // Static App UI HTML (only served to loopback clients for local desktop safety)
+    if req.method == "GET" && (req.path == "/" || req.path == "/index.html") {
+        if !peer.ip().is_loopback() {
+            return write_json(
+                &mut stream,
+                403,
+                &json!({"error": "App UI is loopback only"}),
+            )
+            .await;
+        }
+        return write_html(&mut stream, 200, APP_HTML).await;
+    }
+
+    // Unauthenticated health probe (non-sensitive device info only)
+    if req.method == "GET" && req.path == "/api/v1/health" {
+        let cfg = state.engine.config_snapshot();
+        return write_json(
+            &mut stream,
+            200,
+            &json!({
+                "ok": true,
+                "service": "skysurf",
+                "version": env!("CARGO_PKG_VERSION"),
+                "device_id": cfg.remote.device_id,
+                "device_name": cfg.remote.device_name,
+                "remote_enabled": cfg.remote.enabled,
+            }),
+        )
+        .await;
+    }
+
+    // Pairing code exchange endpoint (rate-limited single-use 6-digit code)
+    if req.method == "POST" && req.path == "/api/v1/pair/exchange" {
+        return handle_pair_exchange(&mut stream, &req, &state).await;
+    }
+
+    // Authenticate every other /api/v1/* endpoint
+    let principal = match authenticate(&req, &state) {
+        Some(p) => p,
+        None => {
+            return write_json(
+                &mut stream,
+                401,
+                &json!({"error": "Unauthorized. Provide a valid Bearer token."}),
+            )
+            .await;
+        }
+    };
+
+    // Live SSE event stream
+    if req.method == "GET" && req.path == "/api/v1/events" {
+        return handle_sse(&mut stream, &state).await;
+    }
+
+    match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/api/v1/status") => handle_status(&mut stream, &state).await,
+        ("POST", "/api/v1/commands") => {
+            handle_run_command(&mut stream, &req, &state, &principal).await
+        }
+        ("POST", "/api/v1/stop") => {
+            state.engine.emergency_stop();
+            write_json(&mut stream, 200, &json!({"ok": true, "stopped": true})).await
+        }
+        // Admin-only routes (local App UI session token required)
+        ("GET", "/api/v1/config") => {
+            if principal != AuthPrincipal::LocalAdmin {
+                return write_json(
+                    &mut stream,
+                    403,
+                    &json!({"error": "Local admin token required"}),
+                )
+                .await;
+            }
+            handle_get_config(&mut stream, &state).await
+        }
+        ("PUT", "/api/v1/config") => {
+            if principal != AuthPrincipal::LocalAdmin {
+                return write_json(
+                    &mut stream,
+                    403,
+                    &json!({"error": "Local admin token required"}),
+                )
+                .await;
+            }
+            handle_put_config(&mut stream, &req, &state).await
+        }
+        ("POST", "/api/v1/providers/test") => {
+            if principal != AuthPrincipal::LocalAdmin {
+                return write_json(
+                    &mut stream,
+                    403,
+                    &json!({"error": "Local admin token required"}),
+                )
+                .await;
+            }
+            handle_test_providers(&mut stream, &state).await
+        }
+        ("POST", "/api/v1/pair/start") => {
+            if principal != AuthPrincipal::LocalAdmin {
+                return write_json(
+                    &mut stream,
+                    403,
+                    &json!({"error": "Local admin token required"}),
+                )
+                .await;
+            }
+            handle_pair_start(&mut stream, &state).await
+        }
+        ("POST", "/api/v1/window/startup") => {
+            if principal != AuthPrincipal::LocalAdmin {
+                return write_json(
+                    &mut stream,
+                    403,
+                    &json!({"error": "Local admin token required"}),
+                )
+                .await;
+            }
+            handle_toggle_startup(&mut stream, &req, &state).await
+        }
+        ("DELETE", p) if p.starts_with("/api/v1/pair/devices/") => {
+            if principal != AuthPrincipal::LocalAdmin {
+                return write_json(
+                    &mut stream,
+                    403,
+                    &json!({"error": "Local admin token required"}),
+                )
+                .await;
+            }
+            let dev_id = p.trim_start_matches("/api/v1/pair/devices/");
+            handle_revoke_device(&mut stream, dev_id, &state).await
+        }
+        _ => write_json(&mut stream, 404, &json!({"error": "Not found"})).await,
+    }
+}
+
+fn authenticate(req: &HttpRequest, state: &ControlState) -> Option<AuthPrincipal> {
+    let token = req.bearer_token()?;
+    if constant_time_eq(token.as_bytes(), state.local_token.as_bytes()) {
+        return Some(AuthPrincipal::LocalAdmin);
+    }
+    let hashed = sha256_hex(token);
+    let cfg = state.engine.config_snapshot();
+    for dev in &cfg.remote.paired_devices {
+        if constant_time_eq(hashed.as_bytes(), dev.token_hash.as_bytes()) {
+            state
+                .device_last_seen
+                .lock()
+                .insert(dev.id.clone(), now_epoch_ms());
+            return Some(AuthPrincipal::PairedDevice {
+                id: dev.id.clone(),
+                name: dev.name.clone(),
+            });
+        }
+    }
+    None
+}
+
+async fn handle_status(stream: &mut TcpStream, state: &ControlState) -> Result<()> {
+    let cfg = state.engine.config_snapshot();
+    let hud = state.engine.current_hud_state();
+    let active_llm_name = cfg
+        .providers
+        .llm_providers
+        .iter()
+        .find(|p| p.id == cfg.providers.active_llm_id)
+        .map(|p| p.name.clone())
+        .unwrap_or_else(|| "Custom LLM".to_string());
+    let active_decision_name = if !cfg.decision.enabled {
+        "Local Heuristics".to_string()
+    } else {
+        cfg.providers
+            .decision_providers
+            .iter()
+            .find(|p| p.id == cfg.providers.active_decision_id)
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| cfg.decision.model.clone())
+    };
+    let addr = state.bound_addr();
+    let body = json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "device_id": cfg.remote.device_id,
+        "device_name": cfg.remote.device_name,
+        "mode": cfg.general.mode,
+        "bar_position": cfg.hud.bar_position,
+        "busy": state.engine.is_busy(),
+        "hud": {
+            "phase": hud.phase,
+            "headline": hud.headline,
+            "mic_muted": hud.mic_muted,
+            "step": hud.step,
+            "max_steps": hud.max_steps,
+        },
+        "active_llm": {
+            "id": cfg.providers.active_llm_id,
+            "name": active_llm_name,
+            "model": cfg.llm.model,
+            "configured": cfg.has_llm_key(),
+        },
+        "active_decision": {
+            "id": cfg.providers.active_decision_id,
+            "name": active_decision_name,
+            "model": cfg.decision.model,
+            "enabled": cfg.decision.enabled,
+            "configured": cfg.has_subq_key(),
+        },
+        "voice": {
+            "configured": cfg.has_voice_key(),
+            "model": cfg.voice.speech_model,
+            "dictionary_count": cfg.voice.sanitized_dictionary().len(),
+        },
+        "remote": {
+            "enabled": cfg.remote.enabled,
+            "bind_lan": cfg.remote.bind_lan,
+            "listening_addr": addr.to_string(),
+            "paired_count": cfg.remote.paired_devices.len(),
+        },
+        "start_on_login": state.hooks.is_startup_enabled(),
+        "history": state.history_snapshot(),
+    });
+    write_json(stream, 200, &body).await
+}
+
+fn masked_config_json(cfg: &Config, last_seen: &HashMap<String, u64>) -> Value {
+    let mut masked = cfg.clone();
+    masked.ensure_provider_profiles();
+    masked.llm.api_key = mask_secret(&masked.llm.api_key);
+    masked.decision.api_key = mask_secret(&masked.decision.api_key);
+    masked.voice.api_key = mask_secret(&masked.voice.api_key);
+    for p in &mut masked.providers.llm_providers {
+        p.api_key = mask_secret(&p.api_key);
+    }
+    for p in &mut masked.providers.decision_providers {
+        p.api_key = mask_secret(&p.api_key);
+    }
+    for d in &mut masked.remote.paired_devices {
+        d.token_hash.clear();
+        if let Some(&ts) = last_seen.get(&d.id) {
+            d.last_seen_ms = ts;
+        }
+    }
+    serde_json::to_value(masked).unwrap_or(json!({}))
+}
+
+async fn handle_get_config(stream: &mut TcpStream, state: &ControlState) -> Result<()> {
+    let cfg = state.engine.config_snapshot();
+    let last_seen = state.device_last_seen.lock().clone();
+    write_json(
+        stream,
+        200,
+        &json!({
+            "config_path": state.cfg_path.display().to_string(),
+            "config": masked_config_json(&cfg, &last_seen),
+        }),
+    )
+    .await
+}
+
+async fn handle_put_config(
+    stream: &mut TcpStream,
+    req: &HttpRequest,
+    state: &ControlState,
+) -> Result<()> {
+    let mut incoming: Config = match serde_json::from_slice(&req.body) {
+        Ok(c) => c,
+        Err(e) => {
+            return write_json(
+                stream,
+                400,
+                &json!({"error": format!("Invalid config JSON: {e}")}),
+            )
+            .await;
+        }
+    };
+
+    let current = state.engine.config_snapshot();
+
+    // Preserve masked API keys & existing paired device hashes
+    if is_masked_placeholder(&incoming.llm.api_key) {
+        incoming.llm.api_key = current.llm.api_key.clone();
+    }
+    if is_masked_placeholder(&incoming.decision.api_key) {
+        incoming.decision.api_key = current.decision.api_key.clone();
+    }
+    if is_masked_placeholder(&incoming.voice.api_key) {
+        incoming.voice.api_key = current.voice.api_key.clone();
+    }
+
+    for p in &mut incoming.providers.llm_providers {
+        if is_masked_placeholder(&p.api_key) {
+            if let Some(prev) = current
+                .providers
+                .llm_providers
+                .iter()
+                .find(|old| old.id == p.id)
+            {
+                p.api_key = prev.api_key.clone();
+            } else {
+                p.api_key.clear();
+            }
+        }
+    }
+    for p in &mut incoming.providers.decision_providers {
+        if is_masked_placeholder(&p.api_key) {
+            if let Some(prev) = current
+                .providers
+                .decision_providers
+                .iter()
+                .find(|old| old.id == p.id)
+            {
+                p.api_key = prev.api_key.clone();
+            } else {
+                p.api_key.clear();
+            }
+        }
+    }
+
+    // Never let PUT /config overwrite paired_devices token hashes (managed via pair/revoke APIs)
+    incoming.remote.paired_devices = current.remote.paired_devices.clone();
+    if incoming.remote.device_id.trim().is_empty() {
+        incoming.remote.device_id = current.remote.device_id.clone();
+    }
+    incoming.voice.dictionary = sanitize_keyterms(&incoming.voice.dictionary);
+    incoming.apply_active_providers();
+
+    if incoming.remote.port < 1024 {
+        return write_json(
+            stream,
+            400,
+            &json!({"error": "remote.port must be between 1024 and 65535"}),
+        )
+        .await;
+    }
+
+    let restart_required = incoming.remote.bind_lan != current.remote.bind_lan
+        || incoming.remote.port != current.remote.port;
+
+    let report = incoming.validate(state.cfg_path.clone());
+    if !report.errors.is_empty() {
+        return write_json(
+            stream,
+            400,
+            &json!({"error": report.errors.join("; "), "errors": report.errors}),
+        )
+        .await;
+    }
+
+    if let Err(e) = incoming.save(&state.cfg_path) {
+        return write_json(
+            stream,
+            500,
+            &json!({"error": format!("Failed to save config: {e}")}),
+        )
+        .await;
+    }
+
+    state.engine.update_config(incoming.clone());
+    state.hooks.on_config_saved(&incoming);
+    let last_seen = state.device_last_seen.lock().clone();
+
+    write_json(
+        stream,
+        200,
+        &json!({
+            "ok": true,
+            "restart_required": restart_required,
+            "warnings": report.warnings,
+            "config": masked_config_json(&incoming, &last_seen),
+        }),
+    )
+    .await
+}
+
+async fn handle_test_providers(stream: &mut TcpStream, state: &ControlState) -> Result<()> {
+    let cfg = state.engine.config_snapshot();
+
+    let llm_fut = async {
+        if !cfg.has_llm_key() {
+            return json!({"status": "unconfigured", "detail": "No API key set"});
+        }
+        match ExperientialClient::new(cfg.llm.clone()) {
+            Ok(client) => {
+                let t = std::time::Instant::now();
+                match client.health_check().await {
+                    Ok(info) => json!({
+                        "status": "ok",
+                        "detail": info,
+                        "model": cfg.llm.model,
+                        "elapsed_ms": t.elapsed().as_millis() as u64,
+                    }),
+                    Err(e) => json!({"status": "error", "detail": e.to_string()}),
+                }
+            }
+            Err(e) => json!({"status": "error", "detail": e.to_string()}),
+        }
+    };
+
+    let subq_fut = async {
+        if !cfg.decision.enabled {
+            return json!({"status": "disabled", "detail": "Using local heuristic router"});
+        }
+        if !cfg.has_subq_key() {
+            return json!({"status": "unconfigured", "detail": "No SubQ API key set"});
+        }
+        match SubqClient::new(cfg.decision.clone()) {
+            Ok(client) => match client.triage_command("turn volume up", None, &[]).await {
+                Ok(t) => json!({
+                    "status": "ok",
+                    "detail": format!("Routed {:?} in {}ms", t.route, t.elapsed_ms),
+                    "model": cfg.decision.model,
+                    "elapsed_ms": t.elapsed_ms,
+                }),
+                Err(e) => json!({"status": "error", "detail": e.to_string()}),
+            },
+            Err(e) => json!({"status": "error", "detail": e.to_string()}),
+        }
+    };
+
+    let (llm_res, decision_res) = tokio::join!(llm_fut, subq_fut);
+    let voice_res = if cfg.has_voice_key() {
+        json!({
+            "status": "ok",
+            "detail": format!(
+                "Key configured ({}, {} dictionary terms)",
+                cfg.voice.speech_model,
+                cfg.voice.sanitized_dictionary().len()
+            ),
+        })
+    } else {
+        json!({"status": "unconfigured", "detail": "No AssemblyAI API key set"})
+    };
+
+    write_json(
+        stream,
+        200,
+        &json!({
+            "llm": llm_res,
+            "decision": decision_res,
+            "voice": voice_res,
+        }),
+    )
+    .await
+}
+
+#[derive(Deserialize)]
+struct RunCommandBody {
+    command: String,
+    #[serde(default)]
+    mode: Option<AgentMode>,
+}
+
+async fn handle_run_command(
+    stream: &mut TcpStream,
+    req: &HttpRequest,
+    state: &ControlState,
+    principal: &AuthPrincipal,
+) -> Result<()> {
+    let body: RunCommandBody = match serde_json::from_slice(&req.body) {
+        Ok(b) => b,
+        Err(e) => {
+            return write_json(
+                stream,
+                400,
+                &json!({"error": format!("Invalid request: {e}")}),
+            )
+            .await;
+        }
+    };
+    let cmd = body.command.trim().to_string();
+    if cmd.is_empty() {
+        return write_json(stream, 400, &json!({"error": "command must not be empty"})).await;
+    }
+
+    let prev_mode = state.engine.config_snapshot().general.mode;
+    if let Some(m) = body.mode {
+        state.engine.set_mode(m);
+    }
+
+    let source = match principal {
+        AuthPrincipal::LocalAdmin => "app".to_string(),
+        AuthPrincipal::PairedDevice { name, .. } => format!("remote:{name}"),
+    };
+
+    let res = state.engine.execute_command(cmd.clone()).await;
+
+    if body.mode.is_some() {
+        state.engine.set_mode(prev_mode);
+    }
+
+    match res {
+        Ok(task) => {
+            state.record_history(HistoryEntry {
+                id: uuid::Uuid::new_v4().to_string(),
+                timestamp_ms: now_epoch_ms(),
+                source,
+                command: cmd,
+                summary: task.summary.clone(),
+                tier_used: task.tier_used.clone(),
+                elapsed_ms: task.elapsed_ms,
+                ok: task.completed && !task.cancelled,
+            });
+            write_json(
+                stream,
+                200,
+                &json!({
+                    "ok": true,
+                    "completed": task.completed,
+                    "cancelled": task.cancelled,
+                    "summary": task.summary,
+                    "steps_taken": task.steps_taken,
+                    "tier_used": task.tier_used,
+                    "elapsed_ms": task.elapsed_ms,
+                }),
+            )
+            .await
+        }
+        Err(err) => {
+            state.record_history(HistoryEntry {
+                id: uuid::Uuid::new_v4().to_string(),
+                timestamp_ms: now_epoch_ms(),
+                source,
+                command: cmd,
+                summary: err.to_string(),
+                tier_used: "error".to_string(),
+                elapsed_ms: 0,
+                ok: false,
+            });
+            write_json(stream, 500, &json!({"ok": false, "error": err.to_string()})).await
+        }
+    }
+}
+
+async fn handle_pair_start(stream: &mut TcpStream, state: &ControlState) -> Result<()> {
+    let raw_bytes = *uuid::Uuid::new_v4().as_bytes();
+    let num =
+        u32::from_be_bytes([raw_bytes[0], raw_bytes[1], raw_bytes[2], raw_bytes[3]]) % 1_000_000;
+    let code = format!("{:03}-{:03}", num / 1000, num % 1000);
+    let expires_at_ms = now_epoch_ms() + PAIR_CODE_TTL_MS;
+    *state.pending_pair.lock() = Some(PendingPair {
+        code: code.clone(),
+        expires_at_ms,
+        failed_attempts: 0,
+    });
+
+    let cfg = state.engine.config_snapshot();
+    let port = state.bound_addr().port();
+    let pair_uri = format!(
+        "skysurf://pair?port={port}&code={code}&device_id={}&name={}",
+        cfg.remote.device_id,
+        url_encode_simple(&cfg.remote.device_name),
+    );
+
+    write_json(
+        stream,
+        200,
+        &json!({
+            "code": code,
+            "expires_at_ms": expires_at_ms,
+            "pair_uri": pair_uri,
+            "port": port,
+            "bind_lan": cfg.remote.bind_lan,
+        }),
+    )
+    .await
+}
+
+#[derive(Deserialize)]
+struct PairExchangeBody {
+    code: String,
+    device_name: String,
+    #[serde(default = "default_platform")]
+    platform: String,
+}
+
+fn default_platform() -> String {
+    "mobile".to_string()
+}
+
+async fn handle_pair_exchange(
+    stream: &mut TcpStream,
+    req: &HttpRequest,
+    state: &ControlState,
+) -> Result<()> {
+    let body: PairExchangeBody = match serde_json::from_slice(&req.body) {
+        Ok(b) => b,
+        Err(e) => {
+            return write_json(
+                stream,
+                400,
+                &json!({"error": format!("Invalid request: {e}")}),
+            )
+            .await;
+        }
+    };
+    let provided = body.code.trim().replace([' ', '-'], "");
+    let now = now_epoch_ms();
+
+    let ok = {
+        let mut slot = state.pending_pair.lock();
+        match slot.as_mut() {
+            Some(p) if now <= p.expires_at_ms => {
+                let expected = p.code.replace('-', "");
+                if constant_time_eq(provided.as_bytes(), expected.as_bytes()) {
+                    *slot = None; // single-use
+                    true
+                } else {
+                    p.failed_attempts += 1;
+                    if p.failed_attempts >= MAX_PAIR_FAILURES {
+                        *slot = None;
+                    }
+                    false
+                }
+            }
+            _ => {
+                *slot = None;
+                false
+            }
+        }
+    };
+
+    if !ok {
+        return write_json(
+            stream,
+            401,
+            &json!({"error": "Invalid or expired pairing code"}),
+        )
+        .await;
+    }
+
+    let raw_token = generate_bearer_token("skp_");
+    let device_id = uuid::Uuid::new_v4().to_string();
+    let device_name = body.device_name.trim().chars().take(60).collect::<String>();
+    let device_name = if device_name.is_empty() {
+        "Paired Device".to_string()
+    } else {
+        device_name
+    };
+    let platform = body.platform.trim().chars().take(24).collect::<String>();
+
+    let mut cfg = state.engine.config_snapshot();
+    cfg.remote.paired_devices.push(PairedDevice {
+        id: device_id.clone(),
+        name: device_name,
+        platform: if platform.is_empty() {
+            "mobile".to_string()
+        } else {
+            platform
+        },
+        token_hash: sha256_hex(&raw_token),
+        paired_at_ms: now,
+        last_seen_ms: now,
+    });
+    let _ = cfg.save(&state.cfg_path);
+    state.engine.update_config(cfg.clone());
+    state.hooks.on_config_saved(&cfg);
+
+    write_json(
+        stream,
+        200,
+        &json!({
+            "ok": true,
+            "device_id": device_id,
+            "token": raw_token,
+            "host_device_id": cfg.remote.device_id,
+            "host_device_name": cfg.remote.device_name,
+        }),
+    )
+    .await
+}
+
+async fn handle_revoke_device(
+    stream: &mut TcpStream,
+    device_id: &str,
+    state: &ControlState,
+) -> Result<()> {
+    let mut cfg = state.engine.config_snapshot();
+    let before = cfg.remote.paired_devices.len();
+    cfg.remote.paired_devices.retain(|d| d.id != device_id);
+    if cfg.remote.paired_devices.len() == before {
+        return write_json(stream, 404, &json!({"error": "Device not found"})).await;
+    }
+    let _ = cfg.save(&state.cfg_path);
+    state.engine.update_config(cfg.clone());
+    state.hooks.on_config_saved(&cfg);
+    write_json(stream, 200, &json!({"ok": true, "revoked": device_id})).await
+}
+
+#[derive(Deserialize)]
+struct StartupBody {
+    enabled: bool,
+}
+
+async fn handle_toggle_startup(
+    stream: &mut TcpStream,
+    req: &HttpRequest,
+    state: &ControlState,
+) -> Result<()> {
+    let body: StartupBody = match serde_json::from_slice(&req.body) {
+        Ok(b) => b,
+        Err(e) => {
+            return write_json(
+                stream,
+                400,
+                &json!({"error": format!("Invalid request: {e}")}),
+            )
+            .await;
+        }
+    };
+    if let Err(e) = state.hooks.set_startup_enabled(body.enabled) {
+        return write_json(stream, 500, &json!({"error": e.to_string()})).await;
+    }
+    let mut cfg = state.engine.config_snapshot();
+    cfg.general.start_on_login = body.enabled;
+    let _ = cfg.save(&state.cfg_path);
+    state.engine.update_config(cfg);
+    write_json(stream, 200, &json!({"ok": true, "enabled": body.enabled})).await
+}
+
+async fn handle_sse(stream: &mut TcpStream, state: &ControlState) -> Result<()> {
+    let header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\nX-Content-Type-Options: nosniff\r\n\r\n";
+    stream.write_all(header.as_bytes()).await?;
+    let mut last_payload = String::new();
+    let mut ticker = tokio::time::interval(Duration::from_millis(450));
+    loop {
+        ticker.tick().await;
+        let hud = state.engine.current_hud_state();
+        let cfg = state.engine.config_snapshot();
+        let payload = json!({
+            "phase": hud.phase,
+            "headline": hud.headline,
+            "mode": cfg.general.mode,
+            "busy": state.engine.is_busy(),
+            "mic_muted": hud.mic_muted,
+            "step": hud.step,
+            "max_steps": hud.max_steps,
+            "history_len": state.history.lock().len(),
+        })
+        .to_string();
+        if payload != last_payload {
+            let msg = format!("data: {payload}\n\n");
+            if stream.write_all(msg.as_bytes()).await.is_err() {
+                break;
+            }
+            last_payload = payload;
+        } else if stream.write_all(b": keepalive\n\n").await.is_err() {
+            break;
+        }
+    }
+    Ok(())
+}
+
+async fn write_json(stream: &mut TcpStream, status: u16, value: &Value) -> Result<()> {
+    let body = serde_json::to_vec(value)?;
+    let reason = status_reason(status);
+    let head = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(head.as_bytes()).await?;
+    stream.write_all(&body).await?;
+    Ok(())
+}
+
+async fn write_html(stream: &mut TcpStream, status: u16, html: &str) -> Result<()> {
+    let body = html.as_bytes();
+    let reason = status_reason(status);
+    let head = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(head.as_bytes()).await?;
+    stream.write_all(body).await?;
+    Ok(())
+}
+
+fn status_reason(code: u16) -> &'static str {
+    match code {
+        200 => "OK",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        500 => "Internal Server Error",
+        _ => "Error",
+    }
+}
+
+fn url_encode_simple(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use skysurf_core::MockPlatformBackend;
+
+    struct DummyHooks;
+    impl ControlHooks for DummyHooks {
+        fn on_config_saved(&self, _cfg: &Config) {}
+        fn set_startup_enabled(&self, _enabled: bool) -> Result<()> {
+            Ok(())
+        }
+        fn is_startup_enabled(&self) -> bool {
+            false
+        }
+    }
+
+    #[tokio::test]
+    async fn auth_config_masking_pairing_and_remote_command_flow() {
+        let dir = std::env::temp_dir().join(format!("skysurf-srv-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.toml");
+
+        let mut cfg = Config::default();
+        cfg.llm.api_key = "xpl_super_secret_key_9999".into();
+        cfg.providers.llm_providers[0].api_key = "xpl_super_secret_key_9999".into();
+        cfg.voice.api_key = "aai_secret_12345678".into();
+        cfg.save(&cfg_path).unwrap();
+
+        let backend = Arc::new(MockPlatformBackend::new());
+        let engine = Arc::new(AgentEngine::new(backend.clone(), cfg));
+        let state = Arc::new(ControlState::new(
+            engine,
+            cfg_path.clone(),
+            Arc::new(DummyHooks),
+        ));
+        let handle = start_control_server(state.clone(), false, 0).await.unwrap();
+        let base = format!("http://127.0.0.1:{}", handle.state.bound_addr().port());
+        let client = reqwest::Client::new();
+
+        // 1. Unauthenticated /api/v1/status must be rejected (401)
+        let r = client
+            .get(format!("{base}/api/v1/status"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 401);
+
+        // 2. GET /api/v1/config with local admin token returns masked secrets
+        let r = client
+            .get(format!("{base}/api/v1/config"))
+            .bearer_auth(&state.local_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let body: Value = r.json().await.unwrap();
+        assert_eq!(body["config"]["llm"]["api_key"], "xpl_••••••••9999");
+
+        // 3. PUT /api/v1/config adding custom dictionary terms preserves masked API keys!
+        let mut updated = body["config"].clone();
+        updated["voice"]["dictionary"] = json!(["Skysurf", "SubQ Snap", "skysurf"]);
+        let r = client
+            .put(format!("{base}/api/v1/config"))
+            .bearer_auth(&state.local_token)
+            .json(&updated)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let live_cfg = state.engine.config_snapshot();
+        assert_eq!(live_cfg.llm.api_key, "xpl_super_secret_key_9999");
+        assert_eq!(live_cfg.voice.dictionary, vec!["Skysurf", "SubQ Snap"]);
+
+        // 4. Full device pairing flow: start -> exchange -> remote command -> revoke!
+        let r = client
+            .post(format!("{base}/api/v1/pair/start"))
+            .bearer_auth(&state.local_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let pair_info: Value = r.json().await.unwrap();
+        let code = pair_info["code"].as_str().unwrap().to_string();
+
+        let r = client
+            .post(format!("{base}/api/v1/pair/exchange"))
+            .json(&json!({"code": code, "device_name": "Pixel 10", "platform": "android"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let paired: Value = r.json().await.unwrap();
+        let device_id = paired["device_id"].as_str().unwrap().to_string();
+        let remote_token = paired["token"].as_str().unwrap().to_string();
+
+        // Remote device CANNOT read desktop API keys (403)
+        let r = client
+            .get(format!("{base}/api/v1/config"))
+            .bearer_auth(&remote_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 403);
+
+        // Remote device CAN run a desktop command!
+        let r = client
+            .post(format!("{base}/api/v1/commands"))
+            .bearer_auth(&remote_token)
+            .json(&json!({"command": "open notepad"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let cmd_res: Value = r.json().await.unwrap();
+        assert_eq!(cmd_res["ok"], true);
+        assert_eq!(cmd_res["tier_used"], "Fast local");
+
+        // Local admin revokes paired device -> remote token immediately fails with 401
+        let r = client
+            .delete(format!("{base}/api/v1/pair/devices/{device_id}"))
+            .bearer_auth(&state.local_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let r = client
+            .get(format!("{base}/api/v1/status"))
+            .bearer_auth(&remote_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 401);
+
+        handle.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

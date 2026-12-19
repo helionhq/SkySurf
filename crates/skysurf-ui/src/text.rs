@@ -1,0 +1,663 @@
+//! Embedded-font text measurement, truncation, wrapping, and alpha compositing.
+//!
+//! Fonts are compiled into the binary via `include_bytes!` (zero runtime file dependencies) and
+//! parsed once per process. Rasterized glyphs are cached behind a `parking_lot::Mutex`, so after a
+//! glyph's first use every subsequent draw is an O(1) hash lookup plus a coverage blit.
+
+use crate::theme::Rgba;
+use fontdue::{Font, FontSettings, Metrics};
+use parking_lot::Mutex;
+use std::collections::HashMap;
+use std::sync::{Arc, OnceLock};
+use tiny_skia::Pixmap;
+
+static UI_SANS_REGULAR: &[u8] = include_bytes!("../assets/fonts/UiSans-Regular.ttf");
+static UI_SANS_BOLD: &[u8] = include_bytes!("../assets/fonts/UiSans-Bold.ttf");
+static JETBRAINS_MONO: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf");
+
+/// Upper bound on cached glyph bitmaps before the cache is flushed (keeps memory bounded when
+/// rendering long streams of unusual characters at many DPI scales).
+const MAX_CACHED_GLYPHS: usize = 4096;
+
+pub const ELLIPSIS: char = '…';
+
+/// Duration of one shimmer sweep across status text.
+pub const SHIMMER_PERIOD_MS: u64 = 1700;
+
+/// Horizontal center (physical px) of the shimmer highlight band at `tick_ms` for text spanning
+/// `[x, x + width)`: sweeps from `x − 60·scale` to `x + width + 60·scale` once per period.
+pub fn shimmer_center(x: f32, width: f32, tick_ms: u64, scale: f32) -> f32 {
+    let t = (tick_ms % SHIMMER_PERIOD_MS) as f32 / SHIMMER_PERIOD_MS as f32;
+    let lead = 60.0 * scale;
+    (x - lead) + t * (width + lead * 2.0)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FontKind {
+    Regular,
+    Bold,
+    Mono,
+}
+
+struct Fonts {
+    regular: Font,
+    bold: Font,
+    mono: Font,
+}
+
+fn load(bytes: &'static [u8], scale: f32) -> Font {
+    let settings = FontSettings {
+        scale,
+        ..FontSettings::default()
+    };
+    Font::from_bytes(bytes, settings).expect("embedded Skysurf font must parse")
+}
+
+fn fonts() -> &'static Fonts {
+    static FONTS: OnceLock<Fonts> = OnceLock::new();
+    FONTS.get_or_init(|| Fonts {
+        regular: load(UI_SANS_REGULAR, 40.0),
+        bold: load(UI_SANS_BOLD, 40.0),
+        mono: load(JETBRAINS_MONO, 40.0),
+    })
+}
+
+impl Fonts {
+    fn get(&self, kind: FontKind) -> &Font {
+        match kind {
+            FontKind::Regular => &self.regular,
+            FontKind::Bold => &self.bold,
+            FontKind::Mono => &self.mono,
+        }
+    }
+
+    fn has_any(&self, ch: char) -> bool {
+        ch.is_whitespace()
+            || self.regular.has_glyph(ch)
+            || self.bold.has_glyph(ch)
+            || self.mono.has_glyph(ch)
+    }
+
+    /// Resolves the font that actually contains `ch`, falling back across the embedded set.
+    fn resolve(&self, kind: FontKind, ch: char) -> (FontKind, &Font) {
+        let primary = self.get(kind);
+        if primary.has_glyph(ch) || ch.is_whitespace() {
+            return (kind, primary);
+        }
+        for alt in [FontKind::Regular, FontKind::Mono, FontKind::Bold] {
+            if alt != kind && self.get(alt).has_glyph(ch) {
+                return (alt, self.get(alt));
+            }
+        }
+        (kind, primary)
+    }
+}
+
+/// A rasterized glyph: fontdue metrics + 8-bit coverage bitmap.
+pub struct Glyph {
+    pub metrics: Metrics,
+    pub coverage: Vec<u8>,
+}
+
+type GlyphKey = (FontKind, u16, char);
+
+/// Thread-safe glyph cache + text layout engine.
+pub struct TextEngine {
+    cache: Mutex<HashMap<GlyphKey, Arc<Glyph>>>,
+}
+
+impl Default for TextEngine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Quantizes a pixel size into tenths for cache keying.
+#[inline]
+fn size_tenths(px: f32) -> u16 {
+    (px.clamp(1.0, 400.0) * 10.0).round() as u16
+}
+
+/// Characters that should never be drawn as glyph boxes.
+#[inline]
+fn sanitize(ch: char) -> char {
+    match ch {
+        '\n' | '\r' | '\t' => ' ',
+        c if c.is_control() => ' ',
+        c => c,
+    }
+}
+
+impl TextEngine {
+    pub fn new() -> Self {
+        // Warm the shared font parse so the first frame is not penalized.
+        let _ = fonts();
+        Self {
+            cache: Mutex::new(HashMap::with_capacity(512)),
+        }
+    }
+
+    /// Returns a cached glyph, rasterizing on first use.
+    pub fn glyph(&self, kind: FontKind, px: f32, ch: char) -> Arc<Glyph> {
+        let ch = sanitize(ch);
+        let key = (kind, size_tenths(px), ch);
+        if let Some(g) = self.cache.lock().get(&key) {
+            return Arc::clone(g);
+        }
+        // Rasterize outside the lock so concurrent renderers do not serialize on it.
+        let size = key.1 as f32 / 10.0;
+        let f = fonts();
+        let glyph = if f.has_any(ch) {
+            let (_, font) = f.resolve(kind, ch);
+            let (metrics, coverage) = font.rasterize(ch, size);
+            Glyph { metrics, coverage }
+        } else if let Some(g) = synthesize(ch, size, kind == FontKind::Bold) {
+            g
+        } else {
+            // Unknown symbol (e.g. emoji): render as a blank space rather than a tofu box.
+            let (metrics, _) = f.get(kind).rasterize(' ', size);
+            Glyph {
+                metrics,
+                coverage: Vec::new(),
+            }
+        };
+        let glyph = Arc::new(glyph);
+        let mut cache = self.cache.lock();
+        if cache.len() >= MAX_CACHED_GLYPHS {
+            cache.clear();
+        }
+        Arc::clone(cache.entry(key).or_insert(glyph))
+    }
+
+    /// True if `ch` renders as a real glyph (embedded font or vector-synthesized symbol).
+    pub fn can_render(&self, ch: char) -> bool {
+        fonts().has_any(sanitize(ch)) || is_synthesized(ch)
+    }
+
+    /// Number of glyph bitmaps currently cached.
+    pub fn cached_glyphs(&self) -> usize {
+        self.cache.lock().len()
+    }
+
+    fn kern(&self, kind: FontKind, px: f32, a: char, b: char) -> f32 {
+        let f = fonts();
+        let (ka, fa) = f.resolve(kind, a);
+        let (kb, _) = f.resolve(kind, b);
+        if ka != kb {
+            return 0.0;
+        }
+        fa.horizontal_kern(a, b, size_tenths(px) as f32 / 10.0)
+            .unwrap_or(0.0)
+    }
+
+    /// Advance width of a single string in physical pixels.
+    pub fn measure(&self, kind: FontKind, px: f32, text: &str) -> f32 {
+        let mut w = 0.0;
+        let mut prev: Option<char> = None;
+        for ch in text.chars().map(sanitize) {
+            if let Some(p) = prev {
+                w += self.kern(kind, px, p, ch);
+            }
+            w += self.glyph(kind, px, ch).metrics.advance_width;
+            prev = Some(ch);
+        }
+        w
+    }
+
+    /// Ascender height of capital letters (used for optical vertical centering).
+    pub fn cap_height(&self, kind: FontKind, px: f32) -> f32 {
+        let g = self.glyph(kind, px, 'H');
+        if g.metrics.height > 0 {
+            g.metrics.height as f32
+        } else {
+            px * 0.7
+        }
+    }
+
+    /// Truncates `text` with a trailing `…` so it fits `max_w` (returns the input when it fits).
+    pub fn ellipsize(&self, kind: FontKind, px: f32, text: &str, max_w: f32) -> String {
+        let clean: String = text.chars().map(sanitize).collect();
+        let clean = clean.trim();
+        if max_w <= 0.0 {
+            return String::new();
+        }
+        if self.measure(kind, px, clean) <= max_w {
+            return clean.to_string();
+        }
+        let ell_w = self.glyph(kind, px, ELLIPSIS).metrics.advance_width;
+        if ell_w > max_w {
+            return String::new();
+        }
+        let budget = max_w - ell_w;
+        let mut out = String::with_capacity(clean.len());
+        let mut w = 0.0;
+        let mut prev: Option<char> = None;
+        for ch in clean.chars() {
+            let mut adv = self.glyph(kind, px, ch).metrics.advance_width;
+            if let Some(p) = prev {
+                adv += self.kern(kind, px, p, ch);
+            }
+            if w + adv > budget {
+                break;
+            }
+            w += adv;
+            out.push(ch);
+            prev = Some(ch);
+        }
+        let mut out = out.trim_end().to_string();
+        out.push(ELLIPSIS);
+        out
+    }
+
+    /// Keeps the *end* of `text` visible, prefixing `…` when it overflows (for text input fields).
+    pub fn ellipsize_start(&self, kind: FontKind, px: f32, text: &str, max_w: f32) -> String {
+        let clean: String = text.chars().map(sanitize).collect();
+        if max_w <= 0.0 {
+            return String::new();
+        }
+        if self.measure(kind, px, &clean) <= max_w {
+            return clean;
+        }
+        let ell_w = self.glyph(kind, px, ELLIPSIS).metrics.advance_width;
+        let budget = max_w - ell_w;
+        let mut w = 0.0;
+        let mut kept: Vec<char> = Vec::new();
+        for ch in clean.chars().rev() {
+            let adv = self.glyph(kind, px, ch).metrics.advance_width;
+            if w + adv > budget {
+                break;
+            }
+            w += adv;
+            kept.push(ch);
+        }
+        let tail: String = kept.into_iter().rev().collect();
+        let mut out = String::with_capacity(tail.len() + 3);
+        out.push(ELLIPSIS);
+        out.push_str(tail.trim_start());
+        out
+    }
+
+    /// Greedy word wrap into at most `max_lines` lines, each no wider than `max_w`.
+    /// Explicit newline characters (`\n`) start a new visual line so multi-line on-screen
+    /// callouts and bulleted notes render cleanly. The last line is ellipsized if text remains.
+    pub fn wrap(
+        &self,
+        kind: FontKind,
+        px: f32,
+        text: &str,
+        max_w: f32,
+        max_lines: usize,
+    ) -> Vec<String> {
+        let mut lines: Vec<String> = Vec::new();
+        if max_lines == 0 || max_w <= 0.0 {
+            return lines;
+        }
+        let paragraphs: Vec<&str> = text.split('\n').collect();
+        for (p_idx, para) in paragraphs.iter().enumerate() {
+            let words: Vec<&str> = para.split_whitespace().collect();
+            if words.is_empty() {
+                continue;
+            }
+            let mut current = String::new();
+            let mut i = 0;
+            while i < words.len() {
+                let word = words[i];
+                let candidate = if current.is_empty() {
+                    word.to_string()
+                } else {
+                    format!("{current} {word}")
+                };
+                if self.measure(kind, px, &candidate) <= max_w {
+                    current = candidate;
+                    i += 1;
+                    continue;
+                }
+                if current.is_empty() {
+                    current = self.ellipsize(kind, px, word, max_w);
+                    i += 1;
+                }
+                if lines.len() + 1 == max_lines {
+                    let rest = std::iter::once(current.as_str())
+                        .chain(words[i..].iter().copied())
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    lines.push(self.ellipsize(kind, px, &rest, max_w));
+                    return lines;
+                }
+                lines.push(std::mem::take(&mut current));
+            }
+            if !current.is_empty() {
+                let has_more = paragraphs[p_idx + 1..].iter().any(|p| !p.trim().is_empty());
+                if lines.len() + 1 == max_lines && has_more {
+                    lines.push(self.ellipsize(kind, px, &format!("{current}..."), max_w));
+                    return lines;
+                }
+                lines.push(current);
+                if lines.len() >= max_lines {
+                    return lines;
+                }
+            }
+        }
+        lines
+    }
+
+    /// Draws `text` with its baseline at `(x, baseline)` (physical pixels), clipped to
+    /// `[clip_x0, clip_x1)` horizontally. Returns the pen advance.
+    pub fn draw_clipped(
+        &self,
+        pm: &mut Pixmap,
+        kind: FontKind,
+        px: f32,
+        text: &str,
+        x: f32,
+        baseline: f32,
+        color: Rgba,
+        clip_x0: f32,
+        clip_x1: f32,
+    ) -> f32 {
+        let pw = pm.width() as i32;
+        let ph = pm.height() as i32;
+        let cx0 = clip_x0.max(0.0).floor() as i32;
+        let cx1 = (clip_x1.min(pw as f32)).ceil() as i32;
+        let mut pen = x;
+        let mut prev: Option<char> = None;
+        let baseline_px = baseline.round();
+        for ch in text.chars().map(sanitize) {
+            if let Some(p) = prev {
+                pen += self.kern(kind, px, p, ch);
+            }
+            let g = self.glyph(kind, px, ch);
+            let m = g.metrics;
+            if m.width > 0 && m.height > 0 && color.a > 0 {
+                let gx = (pen + m.xmin as f32).round() as i32;
+                let gy = baseline_px as i32 - m.ymin - m.height as i32;
+                blit_coverage(
+                    pm.data_mut(),
+                    pw,
+                    ph,
+                    &g.coverage,
+                    m.width,
+                    m.height,
+                    gx,
+                    gy,
+                    color,
+                    cx0,
+                    cx1,
+                );
+            }
+            pen += m.advance_width;
+            prev = Some(ch);
+        }
+        pen - x
+    }
+
+    /// Draws `text` like [`Self::draw_clipped`], but colors every glyph pixel by its physical
+    /// column: `color_at(x)` is evaluated once per column of the visible span (cheap: a few hundred
+    /// calls per line) and the resulting colors are blitted per pixel. Returns the pen advance.
+    pub fn draw_column_colored(
+        &self,
+        pm: &mut Pixmap,
+        kind: FontKind,
+        px: f32,
+        text: &str,
+        x: f32,
+        baseline: f32,
+        color_at: &dyn Fn(f32) -> Rgba,
+        clip_x0: f32,
+        clip_x1: f32,
+    ) -> f32 {
+        let pw = pm.width() as i32;
+        let ph = pm.height() as i32;
+        let tw = self.measure(kind, px, text);
+        let cx0 = clip_x0.max(0.0).max(x - px).floor() as i32;
+        let cx1 = clip_x1.min(pw as f32).min(x + tw + px).ceil() as i32;
+        if cx1 <= cx0 {
+            return tw;
+        }
+        let cols: Vec<Rgba> = (cx0..cx1).map(|c| color_at(c as f32 + 0.5)).collect();
+        let mut pen = x;
+        let mut prev: Option<char> = None;
+        let baseline_px = baseline.round();
+        for ch in text.chars().map(sanitize) {
+            if let Some(p) = prev {
+                pen += self.kern(kind, px, p, ch);
+            }
+            let g = self.glyph(kind, px, ch);
+            let m = g.metrics;
+            if m.width > 0 && m.height > 0 {
+                let gx = (pen + m.xmin as f32).round() as i32;
+                let gy = baseline_px as i32 - m.ymin - m.height as i32;
+                blit_coverage_cols(
+                    pm.data_mut(),
+                    pw,
+                    ph,
+                    &g.coverage,
+                    m.width,
+                    m.height,
+                    gx,
+                    gy,
+                    &cols,
+                    cx0,
+                    cx1,
+                );
+            }
+            pen += m.advance_width;
+            prev = Some(ch);
+        }
+        pen - x
+    }
+
+    /// ChatGPT-style shimmering status text: a soft Gaussian highlight band sweeps left→right
+    /// across the glyphs every [`SHIMMER_PERIOD_MS`], blending each pixel from the muted silver
+    /// `base` to the bright `peak` color. `scale` is the DPI factor (band width ≈ 42 logical px).
+    pub fn draw_shimmer_text(
+        &self,
+        pm: &mut Pixmap,
+        kind: FontKind,
+        px: f32,
+        text: &str,
+        x: f32,
+        baseline: f32,
+        tick_ms: u64,
+        scale: f32,
+        base: Rgba,
+        peak: Rgba,
+        clip_x1: f32,
+    ) -> f32 {
+        let tw = self.measure(kind, px, text).min((clip_x1 - x).max(0.0));
+        let center = shimmer_center(x, tw, tick_ms, scale);
+        let band = 42.0 * scale;
+        let color_at = |cx: f32| {
+            let d = (cx - center) / band;
+            base.mix(peak, (-d * d).exp())
+        };
+        self.draw_column_colored(pm, kind, px, text, x, baseline, &color_at, 0.0, clip_x1)
+    }
+
+    /// Draws text at baseline with no extra clipping.
+    pub fn draw(
+        &self,
+        pm: &mut Pixmap,
+        kind: FontKind,
+        px: f32,
+        text: &str,
+        x: f32,
+        baseline: f32,
+        color: Rgba,
+    ) -> f32 {
+        self.draw_clipped(pm, kind, px, text, x, baseline, color, 0.0, f32::MAX)
+    }
+
+    /// Draws a single line vertically centered (optically, on cap height) at `cy`.
+    pub fn draw_centered_v(
+        &self,
+        pm: &mut Pixmap,
+        kind: FontKind,
+        px: f32,
+        text: &str,
+        x: f32,
+        cy: f32,
+        color: Rgba,
+    ) -> f32 {
+        let baseline = cy + self.cap_height(kind, px) * 0.5;
+        self.draw(pm, kind, px, text, x, baseline, color)
+    }
+}
+
+fn is_synthesized(ch: char) -> bool {
+    matches!(ch, '↵' | '⏎' | '✓' | '✔' | '✅')
+}
+
+/// Vector-rasterizes symbols that none of the embedded fonts contain (return key, check mark),
+/// so labels like `Allow ↵` or `Typing "…" ↵` never show tofu boxes.
+fn synthesize(ch: char, px: f32, bold: bool) -> Option<Glyph> {
+    if !is_synthesized(ch) {
+        return None;
+    }
+    let w = (px * 0.66).ceil().max(4.0);
+    let h = (px * 0.62).ceil().max(4.0);
+    let mut pm = Pixmap::new(w as u32, h as u32)?;
+    let sw = (px * if bold { 0.11 } else { 0.085 }).max(1.0);
+    let m = sw * 0.75;
+    let mut pb = tiny_skia::PathBuilder::new();
+    match ch {
+        '↵' | '⏎' => {
+            let hs = (h * 0.30).max(1.5);
+            let ym = h - m - hs;
+            pb.move_to(w - m, m);
+            pb.line_to(w - m, ym);
+            pb.line_to(m, ym);
+            pb.move_to(m + hs, ym - hs);
+            pb.line_to(m, ym);
+            pb.line_to(m + hs, ym + hs);
+        }
+        _ => {
+            pb.move_to(m, h * 0.55);
+            pb.line_to(w * 0.38, h - m);
+            pb.line_to(w - m, m);
+        }
+    }
+    let path = pb.finish()?;
+    let mut paint = tiny_skia::Paint::default();
+    paint.set_color_rgba8(255, 255, 255, 255);
+    paint.anti_alias = true;
+    let stroke = tiny_skia::Stroke {
+        width: sw,
+        line_cap: tiny_skia::LineCap::Round,
+        line_join: tiny_skia::LineJoin::Round,
+        ..tiny_skia::Stroke::default()
+    };
+    pm.stroke_path(
+        &path,
+        &paint,
+        &stroke,
+        tiny_skia::Transform::identity(),
+        None,
+    );
+    let coverage: Vec<u8> = pm.pixels().iter().map(|p| p.alpha()).collect();
+    let metrics = Metrics {
+        xmin: (px * 0.06).round() as i32,
+        ymin: 0,
+        width: w as usize,
+        height: h as usize,
+        advance_width: w + px * 0.14,
+        ..Metrics::default()
+    };
+    Some(Glyph { metrics, coverage })
+}
+
+/// Composites a glyph coverage mask in `color` (straight alpha) into premultiplied RGBA pixels.
+#[inline]
+fn blit_coverage(
+    data: &mut [u8],
+    pw: i32,
+    ph: i32,
+    coverage: &[u8],
+    gw: usize,
+    gh: usize,
+    gx: i32,
+    gy: i32,
+    color: Rgba,
+    clip_x0: i32,
+    clip_x1: i32,
+) {
+    let x_start = gx.max(clip_x0).max(0);
+    let x_end = (gx + gw as i32).min(clip_x1).min(pw);
+    let y_start = gy.max(0);
+    let y_end = (gy + gh as i32).min(ph);
+    if x_start >= x_end || y_start >= y_end {
+        return;
+    }
+    // Pixmaps are rendered in BGRA memory order (see `Rgba::to_color`).
+    let [c0, c1, c2] = color.pixel_channels();
+    let (c0, c1, c2, sa) = (c0 as u32, c1 as u32, c2 as u32, color.a as u32);
+    for y in y_start..y_end {
+        let row = (y - gy) as usize * gw;
+        let drow = (y * pw) as usize * 4;
+        for x in x_start..x_end {
+            let cov = coverage[row + (x - gx) as usize] as u32;
+            if cov == 0 {
+                continue;
+            }
+            // Effective source alpha (0..=255) = color alpha × coverage.
+            let a = (sa * cov + 127) / 255;
+            if a == 0 {
+                continue;
+            }
+            let inv = 255 - a;
+            let i = drow + x as usize * 4;
+            let d = &mut data[i..i + 4];
+            d[0] = ((c0 * a + d[0] as u32 * inv + 127) / 255) as u8;
+            d[1] = ((c1 * a + d[1] as u32 * inv + 127) / 255) as u8;
+            d[2] = ((c2 * a + d[2] as u32 * inv + 127) / 255) as u8;
+            d[3] = ((a * 255 + d[3] as u32 * inv + 127) / 255) as u8;
+        }
+    }
+}
+
+/// Like [`blit_coverage`] but with a per-column straight-alpha color (`cols[x - col0]`).
+#[inline]
+fn blit_coverage_cols(
+    data: &mut [u8],
+    pw: i32,
+    ph: i32,
+    coverage: &[u8],
+    gw: usize,
+    gh: usize,
+    gx: i32,
+    gy: i32,
+    cols: &[Rgba],
+    col0: i32,
+    col1: i32,
+) {
+    let x_start = gx.max(col0).max(0);
+    let x_end = (gx + gw as i32).min(col1).min(pw);
+    let y_start = gy.max(0);
+    let y_end = (gy + gh as i32).min(ph);
+    if x_start >= x_end || y_start >= y_end {
+        return;
+    }
+    for y in y_start..y_end {
+        let row = (y - gy) as usize * gw;
+        let drow = (y * pw) as usize * 4;
+        for x in x_start..x_end {
+            let cov = coverage[row + (x - gx) as usize] as u32;
+            if cov == 0 {
+                continue;
+            }
+            let color = cols[(x - col0) as usize];
+            let a = (color.a as u32 * cov + 127) / 255;
+            if a == 0 {
+                continue;
+            }
+            let [c0, c1, c2] = color.pixel_channels();
+            let inv = 255 - a;
+            let i = drow + x as usize * 4;
+            let d = &mut data[i..i + 4];
+            d[0] = ((c0 as u32 * a + d[0] as u32 * inv + 127) / 255) as u8;
+            d[1] = ((c1 as u32 * a + d[1] as u32 * inv + 127) / 255) as u8;
+            d[2] = ((c2 as u32 * a + d[2] as u32 * inv + 127) / 255) as u8;
+            d[3] = ((a * 255 + d[3] as u32 * inv + 127) / 255) as u8;
+        }
+    }
+}
