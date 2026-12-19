@@ -2,7 +2,7 @@
 //! All platform calls are delegated to `skysurf_core::MockPlatformBackend`.
 //! `mock()` and `emit_shell_event()` are headless-only test hooks.
 
-use crate::events::ShellEvent;
+use crate::events::{QuickSettingsPatch, ShellEvent};
 use anyhow::{bail, Result};
 use async_trait::async_trait;
 use parking_lot::{Condvar, Mutex};
@@ -84,13 +84,22 @@ impl WinPlatformBackend {
         *self.inner.config.lock() = config.clone();
     }
 
-    /// No native settings window here; immediately re-emits the config so callers see a reply.
+    /// No native settings window here; emits a no-op settings patch so callers see a reply.
     pub fn open_settings_dialog(&self, config: Config, config_path: PathBuf) {
         tracing::info!(
             "settings dialog unavailable on this platform (config: {})",
             config_path.display()
         );
-        let _ = self.inner.events.send(ShellEvent::ConfigUpdated(config));
+        let _ = self
+            .inner
+            .events
+            .send(ShellEvent::QuickSettingsSubmitted(Box::new(
+                QuickSettingsPatch {
+                    base_active_llm_id: config.providers.active_llm_id,
+                    base_active_decision_id: config.providers.active_decision_id,
+                    ..QuickSettingsPatch::default()
+                },
+            )));
     }
 
     pub fn open_app_window(&self, _url: &str) -> Result<()> {
@@ -261,7 +270,7 @@ mod tests {
         backend.open_settings_dialog(Config::default(), PathBuf::from("x.toml"));
         assert!(matches!(
             rx.recv().await,
-            Some(ShellEvent::ConfigUpdated(_))
+            Some(ShellEvent::QuickSettingsSubmitted(_))
         ));
 
         let b2 = backend.clone();

@@ -570,6 +570,7 @@ impl ExperientialClient {
         }
         .await;
 
+        let primary_model = self.cfg.model.trim();
         let catalog_note = match models_result {
             Ok(body) => {
                 let ids: Vec<String> = serde_json::from_str::<Value>(&body)
@@ -581,7 +582,7 @@ impl ExperientialClient {
                     .collect();
                 if ids.is_empty() {
                     None
-                } else if ids.iter().any(|id| id == &self.cfg.model) {
+                } else if ids.iter().any(|id| id == primary_model) {
                     Some(format!("listed among {} models", ids.len()))
                 } else {
                     Some(format!("not listed among {} catalog models", ids.len()))
@@ -595,18 +596,14 @@ impl ExperientialClient {
             Err(_) => None,
         };
 
-        let mut body = self.build_payload(
-            &self.cfg.model,
-            &[ChatMessage::user_text("ping")],
-            &[],
-            false,
-        );
+        let mut body =
+            self.build_payload(primary_model, &[ChatMessage::user_text("ping")], &[], false);
         if let Some(obj) = body.as_object_mut() {
             obj.insert("max_tokens".into(), json!(1));
         }
         let resp = self.send_once(&body).await?;
         let model_name = if resp.model_used.is_empty() {
-            &self.cfg.model
+            primary_model
         } else {
             &resp.model_used
         };

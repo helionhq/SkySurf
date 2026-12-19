@@ -18,7 +18,12 @@ pub enum FastPathMatch {
 /// Carefully defers compound commands ("open chrome and search for ...") to Tier-1 / Tier-2.
 pub fn try_match_fast_path(raw_input: &str) -> Option<FastPathMatch> {
     let raw_stripped = strip_polite_wrappers(raw_input);
-    let cleaned = normalize_command_words(&raw_stripped);
+    // Strip terminal sentence punctuation BEFORE polite wrappers for command-only matching
+    // (so "stop please!" -> "stop please" -> "stop"), while keeping `raw_stripped` intact for
+    // URL and search payloads.
+    let cmd_stripped =
+        strip_polite_wrappers(raw_input.trim().trim_end_matches(['!', '.', '?', ',', ';']));
+    let cleaned = normalize_command_words(&cmd_stripped);
     if cleaned.is_empty() {
         return None;
     }
@@ -132,7 +137,7 @@ fn strip_polite_wrappers(raw: &str) -> String {
 fn normalize_command_words(raw_stripped: &str) -> String {
     let s = raw_stripped
         .trim()
-        .trim_end_matches(['.', '!', '?'])
+        .trim_end_matches(['.', '!', '?', ',', ';'])
         .to_ascii_lowercase();
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -507,6 +512,14 @@ mod tests {
 
         assert!(matches!(
             try_match_fast_path("stop"),
+            Some(FastPathMatch::Cancel)
+        ));
+        assert!(matches!(
+            try_match_fast_path("stop please!"),
+            Some(FastPathMatch::Cancel)
+        ));
+        assert!(matches!(
+            try_match_fast_path("cancel, please."),
             Some(FastPathMatch::Cancel)
         ));
     }

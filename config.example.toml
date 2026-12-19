@@ -32,8 +32,6 @@ edge_margin_px = 14
 show_agent_cursor = true
 # Smooth cursor glide speed in milliseconds (0 = instant jump)
 cursor_glide_ms = 170
-# Auto-hide the HUD bar this many ms after task completion
-done_toast_ms = 4200
 # Default duration in ms for on-screen annotations before auto-fading (0 = stay until cleared)
 annotation_ttl_ms = 15000
 

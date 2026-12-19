@@ -794,6 +794,7 @@ mod native {
     pub struct CaptureParams {
         pub hmon: isize,
         pub monitor_bounds: Rect,
+        pub display_epoch: u64,
         pub max_dim: u32,
         pub jpeg_quality: u8,
         pub region: Option<[f32; 4]>,
@@ -862,8 +863,14 @@ mod native {
             self.own_ui_excluded.store(excluded, Ordering::Release);
         }
 
+        /// Returns the current display layout epoch (incremented on WM_DISPLAYCHANGE /
+        /// WM_SETTINGCHANGE / WM_DPICHANGED).
+        pub fn current_display_epoch(&self) -> u64 {
+            self.display_epoch.load(Ordering::Acquire)
+        }
+
         /// Notifies the worker of a display mode / rotation change so per-monitor DXGI
-        /// fallback can be re-evaluated.
+        /// fallback can be re-evaluated and in-flight captures with stale geometry are rejected.
         pub fn notify_display_change(&self) {
             self.display_epoch.fetch_add(1, Ordering::Release);
         }
@@ -889,7 +896,14 @@ mod native {
             if reply.is_closed() {
                 continue;
             }
-            engine.sync_display_epoch(display_epoch.load(Ordering::Acquire));
+            let live_epoch = display_epoch.load(Ordering::Acquire);
+            engine.sync_display_epoch(live_epoch);
+            if live_epoch != req.display_epoch {
+                let _ = reply.send(Err(anyhow!(
+                    "display layout changed before screenshot acquisition"
+                )));
+                continue;
+            }
             let started = Instant::now();
             // Re-read visibility immediately before acquisition so a newly shown HUD
             // switches to GDI when WDA_EXCLUDEFROMCAPTURE is unavailable.
@@ -897,6 +911,12 @@ mod native {
                 !own_ui_excluded.load(Ordering::Acquire) && own_ui_visible.load(Ordering::Acquire);
             let captured = engine.capture(req.hmon, req.monitor_bounds, force_gdi);
             if reply.is_closed() {
+                continue;
+            }
+            if display_epoch.load(Ordering::Acquire) != req.display_epoch {
+                let _ = reply.send(Err(anyhow!(
+                    "display layout changed during screenshot acquisition"
+                )));
                 continue;
             }
             let result = captured

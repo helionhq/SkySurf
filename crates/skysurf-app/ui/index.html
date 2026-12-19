@@ -714,9 +714,16 @@
   let cfg = null;
   let dirty = false;
   let draftRev = 0;
-  let saveSeq = 0;
-  let appliedSaveSeq = 0;
-  let lastHistoryRev = null;
+  let saveChain = Promise.resolve();
+  let stopPending = false;
+  let stopPollTimer = null;
+  let advertisedHistoryRev = null;
+  let renderedHistoryRev = null;
+  let statusRefreshPromise = null;
+  let statusRefreshAgain = false;
+  let statusRetryTimer = null;
+  let statusSeq = 0;
+  let appliedStatusSeq = 0;
   let modalMode = null; // { kind: "llm" | "decision", editId: string | null }
   let lastPairUri = "";
 
@@ -1165,6 +1172,15 @@ curl -X POST http://127.0.0.1:${port}/api/v1/commands \\
 
   document.querySelectorAll("input, select").forEach((el) => {
     if (el.id === "quickCmd" || el.id === "dictInput" || el.closest("#provModal")) return;
+    const isEditableField =
+      el.tagName === "INPUT" &&
+      !["checkbox", "radio", "button", "submit", "reset"].includes((el.type || "").toLowerCase());
+    if (isEditableField) {
+      el.addEventListener("input", () => {
+        if (!cfg) return;
+        markDirty();
+      });
+    }
     el.addEventListener("change", () => {
       if (!cfg) return;
       if (el.id === "genStartup") {
@@ -1205,16 +1221,14 @@ curl -X POST http://127.0.0.1:${port}/api/v1/commands \\
     $("statVoiceSub").textContent = "0 custom terms";
   });
 
-  async function saveConfig(silent) {
-    if (!cfg) return false;
-    collectForm();
-    const submittedRev = draftRev;
-    const seq = ++saveSeq;
-    const payload = JSON.parse(JSON.stringify(cfg));
-    try {
-      const res = await api("PUT", "/api/v1/config", payload);
-      if (seq > appliedSaveSeq) {
-        appliedSaveSeq = seq;
+  function saveConfig(silent) {
+    const run = async () => {
+      if (!cfg) return false;
+      collectForm();
+      const submittedRev = draftRev;
+      const payload = JSON.parse(JSON.stringify(cfg));
+      try {
+        const res = await api("PUT", "/api/v1/config", payload);
         if (draftRev === submittedRev) {
           cfg = res.config;
           setDirty(false);
@@ -1224,17 +1238,20 @@ curl -X POST http://127.0.0.1:${port}/api/v1/commands \\
           cfg.remote.paired_devices = res.config.remote.paired_devices || [];
           renderPairedDevices();
         }
+        if (!silent) {
+          toast(res.restart_required
+            ? "Saved. Restart Skysurf to apply control server port or startup change."
+            : "Configuration saved and applied");
+        }
+        return true;
+      } catch (e) {
+        toast("Save failed: " + e.message);
+        return false;
       }
-      if (!silent) {
-        toast(res.restart_required
-          ? "Saved. Restart Skysurf to apply control server port or startup change."
-          : "Configuration saved and applied");
-      }
-      return true;
-    } catch (e) {
-      toast("Save failed: " + e.message);
-      return false;
-    }
+    };
+    const next = saveChain.then(run, run);
+    saveChain = next.catch(() => {});
+    return next;
   }
   $("btnSave").addEventListener("click", () => saveConfig(false));
   window.addEventListener("keydown", (e) => {
@@ -1271,23 +1288,57 @@ curl -X POST http://127.0.0.1:${port}/api/v1/commands \\
     }
   });
 
+  function clearStopPoll() {
+    if (stopPollTimer) {
+      clearTimeout(stopPollTimer);
+      stopPollTimer = null;
+    }
+  }
+
+  function scheduleStopPoll() {
+    clearStopPoll();
+    if (!stopPending) return;
+    stopPollTimer = setTimeout(() => {
+      stopPollTimer = null;
+      if (!stopPending) return;
+      refreshStatus()
+        .catch(() => {})
+        .finally(() => {
+          if (stopPending) scheduleStopPoll();
+        });
+    }, 500);
+  }
+
+  function syncStopPending(inFlight) {
+    if (stopPending && inFlight === false) {
+      stopPending = false;
+      clearStopPoll();
+      $("liveBanner").style.display = "block";
+      $("liveBanner").textContent = "Stopped";
+    }
+  }
+
   async function runQuick() {
     const cmd = $("quickCmd").value.trim();
     if (!cmd) return;
     $("quickCmd").value = "";
+    stopPending = false;
+    clearStopPoll();
     $("btnRunQuick").disabled = true;
     $("btnStopNow").style.display = "inline-flex";
     $("liveBanner").style.display = "block";
     $("liveBanner").innerHTML = '<span class="shimmer">Running: ' + esc(cmd) + '...</span>';
     try {
       const r = await api("POST", "/api/v1/commands", { command: cmd });
+      stopPending = false;
+      clearStopPoll();
       $("liveBanner").textContent = (r.summary || "Done") + " (" + r.tier_used + " · " + r.elapsed_ms + "ms)";
       await refreshStatus();
     } catch (e) {
       $("liveBanner").textContent = "Error: " + e.message;
     } finally {
       $("btnRunQuick").disabled = false;
-      $("btnStopNow").style.display = "none";
+      if (!stopPending) $("btnStopNow").style.display = "none";
     }
   }
   $("btnRunQuick").addEventListener("click", runQuick);
@@ -1298,9 +1349,13 @@ curl -X POST http://127.0.0.1:${port}/api/v1/commands \\
       const r = await api("POST", "/api/v1/stop");
       $("liveBanner").style.display = "block";
       if (r.in_flight) {
+        stopPending = true;
         $("liveBanner").textContent = "Stop requested. Waiting for active desktop action to finish...";
         toast("Stop requested (active action still finishing)");
+        scheduleStopPoll();
       } else {
+        stopPending = false;
+        clearStopPoll();
         $("liveBanner").textContent = "Stopped";
         toast("Emergency stop confirmed");
       }
@@ -1335,14 +1390,61 @@ curl -X POST http://127.0.0.1:${port}/api/v1/commands \\
     }
   });
 
-  async function refreshStatus() {
-    const st = await api("GET", "/api/v1/status");
-    if (typeof st.history_rev === "number") lastHistoryRev = st.history_rev;
-    $("appVer").textContent = "v" + st.version;
-    $("listenAddrBadge").textContent = st.remote.listening_addr;
-    $("liveDot").classList.toggle("live", !!st.busy);
-    $("liveStatusText").textContent = st.busy ? (st.hud.headline || "Working...") : "Ready in tray";
-    renderHistory(st.history);
+  function scheduleStatusRefresh() {
+    if (statusRetryTimer) {
+      clearTimeout(statusRetryTimer);
+      statusRetryTimer = null;
+    }
+    refreshStatus().catch(() => {
+      if (advertisedHistoryRev !== null && advertisedHistoryRev !== renderedHistoryRev && !statusRetryTimer) {
+        statusRetryTimer = setTimeout(() => {
+          statusRetryTimer = null;
+          scheduleStatusRefresh();
+        }, 1500);
+      }
+    });
+  }
+
+  function refreshStatus() {
+    if (statusRefreshPromise) {
+      statusRefreshAgain = true;
+      return statusRefreshPromise;
+    }
+    let succeeded = false;
+    const run = async () => {
+      const seq = ++statusSeq;
+      const st = await api("GET", "/api/v1/status");
+      if (seq > appliedStatusSeq) {
+        appliedStatusSeq = seq;
+        $("appVer").textContent = "v" + st.version;
+        $("listenAddrBadge").textContent = st.remote.listening_addr;
+        $("liveDot").classList.toggle("live", !!st.busy);
+        $("liveStatusText").textContent = st.busy ? (st.hud.headline || "Working...") : "Ready in tray";
+        $("btnStopNow").style.display = (st.busy || st.in_flight) ? "inline-flex" : "none";
+        syncStopPending(st.in_flight);
+        renderHistory(st.history);
+        if (typeof st.history_rev === "number") {
+          renderedHistoryRev = st.history_rev;
+          if (advertisedHistoryRev === null || st.history_rev > advertisedHistoryRev) {
+            advertisedHistoryRev = st.history_rev;
+          }
+        }
+      }
+      succeeded = true;
+    };
+    const p = run().finally(() => {
+      statusRefreshPromise = null;
+      const needsFollowUp =
+        succeeded &&
+        (statusRefreshAgain ||
+          (advertisedHistoryRev !== null && advertisedHistoryRev !== renderedHistoryRev));
+      statusRefreshAgain = false;
+      if (needsFollowUp) {
+        scheduleStatusRefresh();
+      }
+    });
+    statusRefreshPromise = p;
+    return p;
   }
 
   async function refreshAll() {
@@ -1355,18 +1457,26 @@ curl -X POST http://127.0.0.1:${port}/api/v1/commands \\
   function startEvents() {
     if (!TOKEN) return;
     const es = new EventSource("/api/v1/events?token=" + encodeURIComponent(TOKEN));
+    es.onopen = () => {
+      if (advertisedHistoryRev !== null && advertisedHistoryRev !== renderedHistoryRev) {
+        scheduleStatusRefresh();
+      }
+    };
     es.onmessage = (ev) => {
       try {
         const d = JSON.parse(ev.data);
-        $("liveDot").classList.toggle("live", !!d.busy || d.phase === "listening");
-        $("liveStatusText").textContent = d.busy ? (d.headline || "Working...") : (d.phase === "listening" ? "Listening..." : "Ready in tray");
-        $("btnStopNow").style.display = d.busy ? "inline-flex" : "none";
+        $("liveDot").classList.toggle("live", !!d.busy || !!d.in_flight || d.phase === "listening");
+        $("liveStatusText").textContent = d.busy
+          ? (d.headline || "Working...")
+          : (d.in_flight ? "Stopping active action..." : (d.phase === "listening" ? "Listening..." : "Ready in tray"));
+        $("btnStopNow").style.display = (d.busy || d.in_flight) ? "inline-flex" : "none";
+        syncStopPending(d.in_flight);
         if (typeof d.history_rev === "number") {
-          if (lastHistoryRev !== null && d.history_rev !== lastHistoryRev) {
-            lastHistoryRev = d.history_rev;
-            refreshStatus().catch(() => {});
-          } else {
-            lastHistoryRev = d.history_rev;
+          if (advertisedHistoryRev === null || d.history_rev > advertisedHistoryRev) {
+            advertisedHistoryRev = d.history_rev;
+          }
+          if (renderedHistoryRev === null || advertisedHistoryRev !== renderedHistoryRev) {
+            scheduleStatusRefresh();
           }
         }
       } catch {}

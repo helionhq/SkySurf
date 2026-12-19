@@ -5,22 +5,25 @@ use crate::input;
 use crate::util::{from_wide, hwnd_from, hwnd_to_isize, wide};
 use anyhow::{anyhow, bail, Context, Result};
 use skysurf_core::{CommandOutput, MediaCommand, Rect, WindowCommand, WindowInfo};
+use std::io::Read as _;
+use std::os::windows::io::FromRawHandle;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::io::AsyncReadExt;
 use windows::core::{w, PWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, GlobalFree, BOOL, HANDLE, HGLOBAL, HWND, LPARAM, RECT, WPARAM,
+    CloseHandle, GlobalFree, SetHandleInformation, BOOL, HANDLE, HANDLE_FLAGS, HANDLE_FLAG_INHERIT,
+    HGLOBAL, HWND, INVALID_HANDLE_VALUE, LPARAM, RECT, WAIT_OBJECT_0, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+use windows::Win32::Security::SECURITY_ATTRIBUTES;
 use windows::Win32::System::Com::{
     CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
 };
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
-    SetClipboardData,
+    CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
+    IsClipboardFormatAvailable, OpenClipboard, SetClipboardData,
 };
 use windows::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
@@ -30,10 +33,13 @@ use windows::Win32::System::JobObjects::{
 use windows::Win32::System::Memory::{
     GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
 };
+use windows::Win32::System::Pipes::CreatePipe;
 use windows::Win32::System::Shutdown::LockWorkStation;
 use windows::Win32::System::Threading::{
-    GetCurrentProcessId, GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW,
-    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    CreateProcessW, GetCurrentProcessId, GetCurrentThreadId, GetExitCodeProcess, OpenProcess,
+    QueryFullProcessImageNameW, ResumeThread, TerminateProcess, WaitForSingleObject,
+    CREATE_NO_WINDOW, CREATE_SUSPENDED, PROCESS_INFORMATION, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOW,
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -44,7 +50,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 const CF_UNICODETEXT: u32 = 13;
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const MAX_OUTPUT: usize = 8 * 1024;
 
 // =============================================================================================
@@ -813,17 +818,15 @@ pub fn get_clipboard() -> Result<String> {
     }
 }
 
-/// Replaces the clipboard contents with Unicode text.
-/// Uses an application-owned HWND (required by Win32 when calling `EmptyClipboard` before
-/// `SetClipboardData`) and prepares the replacement buffer before emptying the clipboard so
-/// allocation failures leave existing clipboard contents intact.
-pub fn set_clipboard(owner: HWND, text: &str) -> Result<()> {
+/// Replaces the clipboard contents with Unicode text and returns the resulting
+/// Win32 clipboard sequence number so callers can verify ownership before restoring.
+pub fn set_clipboard_returning_seq(owner: HWND, text: &str) -> Result<u32> {
     if owner.is_invalid() {
         bail!("set_clipboard requires a valid owner window");
     }
     let units: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
     let bytes = units.len() * 2;
-    unsafe {
+    let seq = unsafe {
         let hg = GlobalAlloc(GMEM_MOVEABLE, bytes).context("GlobalAlloc failed")?;
         let ptr = GlobalLock(hg) as *mut u16;
         if ptr.is_null() {
@@ -848,23 +851,69 @@ pub fn set_clipboard(owner: HWND, text: &str) -> Result<()> {
             let _ = GlobalFree(hg);
             return Err(anyhow!("SetClipboardData failed: {e}"));
         }
-        // Ownership of `hg` passed to the system.
-    }
+        // Ownership of `hg` passed to the system. Capture sequence while still holding clipboard.
+        GetClipboardSequenceNumber()
+    };
+    Ok(seq)
+}
+
+pub fn set_clipboard(owner: HWND, text: &str) -> Result<()> {
+    let _ = set_clipboard_returning_seq(owner, text)?;
     Ok(())
+}
+
+/// Restores `text` into the clipboard ONLY if the clipboard sequence number still equals
+/// `expected_seq` while the clipboard is open, preventing overwrites when the user copied new
+/// content during a paste wait. Returns `Ok(true)` if restored, `Ok(false)` if skipped.
+pub fn restore_clipboard_if_seq_matches(
+    owner: HWND,
+    expected_seq: u32,
+    text: &str,
+) -> Result<bool> {
+    if owner.is_invalid() {
+        bail!("restore_clipboard requires a valid owner window");
+    }
+    let units: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let bytes = units.len() * 2;
+    unsafe {
+        let _guard = ClipboardGuard::open(Some(owner))?;
+        if GetClipboardSequenceNumber() != expected_seq {
+            return Ok(false);
+        }
+        let hg = GlobalAlloc(GMEM_MOVEABLE, bytes).context("GlobalAlloc failed")?;
+        let ptr = GlobalLock(hg) as *mut u16;
+        if ptr.is_null() {
+            let _ = GlobalFree(hg);
+            bail!("GlobalLock failed");
+        }
+        std::ptr::copy_nonoverlapping(units.as_ptr(), ptr, units.len());
+        let _ = GlobalUnlock(hg);
+
+        if let Err(e) = EmptyClipboard() {
+            let _ = GlobalFree(hg);
+            return Err(anyhow!("EmptyClipboard failed: {e}"));
+        }
+        if let Err(e) = SetClipboardData(CF_UNICODETEXT, HANDLE(hg.0)) {
+            let _ = GlobalFree(hg);
+            return Err(anyhow!("SetClipboardData failed: {e}"));
+        }
+    }
+    Ok(true)
 }
 
 // =============================================================================================
 // Shell commands
 // =============================================================================================
 
-/// Drains a child pipe concurrently while retaining at most `MAX_OUTPUT` bytes in memory,
+/// Synchronously drains a child pipe handle while retaining at most `MAX_OUTPUT` bytes in memory,
 /// discarding excess bytes so verbose commands neither exhaust RAM nor deadlock on full pipes.
-async fn read_pipe_capped<R: tokio::io::AsyncRead + Unpin>(mut reader: R) -> (Vec<u8>, usize) {
+fn read_pipe_capped_sync(raw_handle: isize) -> (Vec<u8>, usize) {
+    let mut file = unsafe { std::fs::File::from_raw_handle(raw_handle as *mut core::ffi::c_void) };
     let mut kept = Vec::new();
     let mut dropped = 0usize;
     let mut chunk = [0u8; 4096];
     loop {
-        match reader.read(&mut chunk).await {
+        match file.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => {
                 if kept.len() < MAX_OUTPUT {
@@ -888,6 +937,27 @@ fn format_capped_output(raw: &[u8], dropped: usize) -> String {
         s.to_string()
     } else {
         format!("{s}\n…[truncated {dropped} bytes]")
+    }
+}
+
+struct OwnedHandle(HANDLE);
+unsafe impl Send for OwnedHandle {}
+
+impl OwnedHandle {
+    fn into_raw_isize(self) -> isize {
+        let raw = self.0 .0 as isize;
+        std::mem::forget(self);
+        raw
+    }
+}
+
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
     }
 }
 
@@ -915,8 +985,8 @@ impl JobGuard {
         }
     }
 
-    fn assign_raw_process(&self, raw_handle: *mut core::ffi::c_void) -> bool {
-        unsafe { AssignProcessToJobObject(self.0, HANDLE(raw_handle)).is_ok() }
+    fn assign_process(&self, proc_handle: HANDLE) -> bool {
+        unsafe { AssignProcessToJobObject(self.0, proc_handle).is_ok() }
     }
 
     fn terminate_all(&self) -> bool {
@@ -932,15 +1002,106 @@ impl Drop for JobGuard {
     }
 }
 
+fn create_inheritable_pipe() -> Result<(OwnedHandle, OwnedHandle)> {
+    let mut read_h = HANDLE::default();
+    let mut write_h = HANDLE::default();
+    let sa = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: std::ptr::null_mut(),
+        bInheritHandle: BOOL(1),
+    };
+    unsafe {
+        CreatePipe(&mut read_h, &mut write_h, Some(&sa), 0).context("CreatePipe failed")?;
+        let read_guard = OwnedHandle(read_h);
+        let write_guard = OwnedHandle(write_h);
+        // Only the child-facing write end may be inherited; parent read end stays non-inheritable.
+        SetHandleInformation(read_guard.0, HANDLE_FLAG_INHERIT.0, HANDLE_FLAGS(0))
+            .context("SetHandleInformation failed")?;
+        Ok((read_guard, write_guard))
+    }
+}
+
 fn utf16le_base64(s: &str) -> String {
     use base64::Engine;
     let bytes: Vec<u8> = s.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
     base64::engine::general_purpose::STANDARD.encode(bytes)
 }
 
-/// Runs a PowerShell (default) or CMD command hidden, with a 20 s timeout, streaming 8 KB
-/// output cap per pipe, Windows Job Object containment for all descendants, and immediate
-/// cancellation support.
+fn spawn_contained_shell(
+    cmdline_str: &str,
+    cancel: Option<&AtomicBool>,
+) -> Result<(JobGuard, isize, isize, isize)> {
+    let mut cmdline_wide: Vec<u16> = cmdline_str
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+
+    // Establish mandatory Job Object containment BEFORE spawning.
+    let job = JobGuard::create_kill_on_close()
+        .context("Could not create Windows Job Object for shell containment")?;
+    let (out_read, out_write) = create_inheritable_pipe()?;
+    let (err_read, err_write) = create_inheritable_pipe()?;
+
+    let si = STARTUPINFOW {
+        cb: std::mem::size_of::<STARTUPINFOW>() as u32,
+        dwFlags: STARTF_USESTDHANDLES,
+        hStdInput: INVALID_HANDLE_VALUE,
+        hStdOutput: out_write.0,
+        hStdError: err_write.0,
+        ..Default::default()
+    };
+    let mut pi = PROCESS_INFORMATION::default();
+    unsafe {
+        CreateProcessW(
+            None,
+            PWSTR(cmdline_wide.as_mut_ptr()),
+            None,
+            None,
+            true,
+            CREATE_NO_WINDOW | CREATE_SUSPENDED,
+            None,
+            None,
+            &si,
+            &mut pi,
+        )
+        .context("failed to start shell process")?;
+    }
+    let proc_handle = OwnedHandle(pi.hProcess);
+    let thread_handle = OwnedHandle(pi.hThread);
+    // Drop parent write ends immediately so pipes reach EOF as soon as child tree exits.
+    drop(out_write);
+    drop(err_write);
+
+    // Assign suspended root process to Job Object BEFORE resuming so no descendant can escape.
+    if !job.assign_process(proc_handle.0) {
+        unsafe {
+            let _ = TerminateProcess(proc_handle.0, 1);
+        }
+        bail!("Failed to contain shell in Windows Job Object; refused to start uncontained shell");
+    }
+    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        let _ = job.terminate_all();
+        bail!("Command cancelled before execution");
+    }
+    let resumed = unsafe { ResumeThread(thread_handle.0) };
+    if resumed == u32::MAX {
+        let _ = job.terminate_all();
+        bail!("Failed to resume contained shell process");
+    }
+    drop(thread_handle);
+
+    Ok((
+        job,
+        proc_handle.into_raw_isize(),
+        out_read.into_raw_isize(),
+        err_read.into_raw_isize(),
+    ))
+}
+
+/// Runs a PowerShell (default) or CMD command hidden, with a 20 s deadline, streaming 8 KB
+/// output cap per pipe, mandatory Windows Job Object containment BEFORE the shell executes its
+/// first instruction (`CREATE_SUSPENDED` -> `AssignProcessToJobObject` -> `ResumeThread`), and
+/// a single deadline + cancellation loop covering BOTH process exit AND output pipe draining.
 pub async fn run_command(
     command: &str,
     shell: &str,
@@ -949,121 +1110,144 @@ pub async fn run_command(
     if cancel.as_ref().is_some_and(|c| c.load(Ordering::Acquire)) {
         bail!("Command cancelled before launch");
     }
-    let mut cmd = if shell.trim().eq_ignore_ascii_case("cmd") {
-        let mut c = tokio::process::Command::new("cmd.exe");
-        c.args(["/D", "/S", "/C"]).raw_arg(format!("\"{command}\""));
-        c
+
+    let cmdline_str = if shell.trim().eq_ignore_ascii_case("cmd") {
+        format!("cmd.exe /D /S /C \"{command}\"")
     } else {
         // -EncodedCommand sidesteps every quoting pitfall; force UTF-8 output.
         let script = format!(
             "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; $ProgressPreference='SilentlyContinue'; {command}"
         );
-        let mut c = tokio::process::Command::new("powershell.exe");
-        c.args([
-            "-NoLogo",
-            "-NoProfile",
-            "-NonInteractive",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-EncodedCommand",
-        ])
-        .arg(utf16le_base64(&script));
-        c
-    };
-    cmd.creation_flags(CREATE_NO_WINDOW)
-        .kill_on_drop(true)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
-
-    let mut child = cmd.spawn().context("failed to start shell")?;
-    let job = JobGuard::create_kill_on_close().ok();
-    let in_job = match (&job, child.raw_handle()) {
-        (Some(j), Some(h)) => j.assign_raw_process(h),
-        _ => false,
+        format!(
+            "powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand {}",
+            utf16le_base64(&script)
+        )
     };
 
-    let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
-    let out_task = tokio::spawn(async move {
-        match stdout_pipe {
-            Some(r) => read_pipe_capped(r).await,
-            None => (Vec::new(), 0),
-        }
-    });
-    let err_task = tokio::spawn(async move {
-        match stderr_pipe {
-            Some(r) => read_pipe_capped(r).await,
-            None => (Vec::new(), 0),
-        }
+    let (job, proc_raw, out_raw, err_raw) = spawn_contained_shell(&cmdline_str, cancel.as_deref())?;
+
+    let (out_tx, mut out_rx) = tokio::sync::oneshot::channel();
+    tokio::task::spawn_blocking(move || {
+        let _ = out_tx.send(read_pipe_capped_sync(out_raw));
     });
 
+    let (err_tx, mut err_rx) = tokio::sync::oneshot::channel();
+    tokio::task::spawn_blocking(move || {
+        let _ = err_tx.send(read_pipe_capped_sync(err_raw));
+    });
+
+    let (exit_tx, mut exit_rx) = tokio::sync::oneshot::channel();
+    tokio::task::spawn_blocking(move || {
+        let handle = OwnedHandle(HANDLE(proc_raw as *mut core::ffi::c_void));
+        let wait_res = unsafe { WaitForSingleObject(handle.0, u32::MAX) };
+        let res = if wait_res == WAIT_OBJECT_0 {
+            let mut code = 0u32;
+            if unsafe { GetExitCodeProcess(handle.0, &mut code) }.is_ok() {
+                Ok(code as i32)
+            } else {
+                Ok(-1)
+            }
+        } else {
+            Err(anyhow!("WaitForSingleObject returned {wait_res:?}"))
+        };
+        let _ = exit_tx.send(res);
+    });
+
+    // Enforce ONE shared 20 s deadline and 25 ms cancellation check across BOTH process exit
+    // AND both output pipe drains so a background child holding an inherited pipe can never
+    // hang Stop or block subsequent commands.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
     let mut poll = tokio::time::interval(Duration::from_millis(25));
-    enum WaitOutcome {
-        Exited(std::io::Result<std::process::ExitStatus>),
-        Cancelled,
-        TimedOut,
-    }
-    let outcome = loop {
+    let mut exit_code: Option<Result<i32>> = None;
+    let mut stdout_res: Option<(Vec<u8>, usize)> = None;
+    let mut stderr_res: Option<(Vec<u8>, usize)> = None;
+    let mut cancelled = false;
+    let mut timed_out = false;
+
+    while exit_code.is_none() || stdout_res.is_none() || stderr_res.is_none() {
         tokio::select! {
-            status = child.wait() => break WaitOutcome::Exited(status),
-            _ = tokio::time::sleep_until(deadline) => break WaitOutcome::TimedOut,
+            res = &mut exit_rx, if exit_code.is_none() => {
+                exit_code = Some(res.unwrap_or_else(|_| Err(anyhow!("shell waiter closed"))));
+            }
+            res = &mut out_rx, if stdout_res.is_none() => {
+                stdout_res = Some(res.unwrap_or_default());
+            }
+            res = &mut err_rx, if stderr_res.is_none() => {
+                stderr_res = Some(res.unwrap_or_default());
+            }
+            _ = tokio::time::sleep_until(deadline) => {
+                timed_out = true;
+                break;
+            }
             _ = poll.tick() => {
                 if cancel.as_ref().is_some_and(|c| c.load(Ordering::Acquire)) {
-                    break WaitOutcome::Cancelled;
+                    cancelled = true;
+                    break;
                 }
             }
         }
-    };
+    }
 
-    match outcome {
-        WaitOutcome::Exited(Ok(status)) => {
-            let (out_bytes, out_drop) = out_task.await.unwrap_or_default();
-            let (err_bytes, err_drop) = err_task.await.unwrap_or_default();
-            Ok(CommandOutput {
-                exit_code: status.code().unwrap_or(-1),
-                stdout: format_capped_output(&out_bytes, out_drop),
-                stderr: format_capped_output(&err_bytes, err_drop),
-            })
+    if cancelled {
+        let terminated_tree = job.terminate_all();
+        drop(job);
+        if exit_code.is_none() {
+            let _ = tokio::time::timeout(Duration::from_secs(2), &mut exit_rx).await;
         }
-        WaitOutcome::Exited(Err(e)) => {
-            out_task.abort();
-            err_task.abort();
-            Err(anyhow!("shell command failed: {e}"))
+        if stdout_res.is_none() {
+            let _ = tokio::time::timeout(Duration::from_millis(300), &mut out_rx).await;
         }
-        WaitOutcome::Cancelled => {
-            let terminated_tree = in_job && job.as_ref().is_some_and(JobGuard::terminate_all);
-            let _ = child.kill().await;
-            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
-            out_task.abort();
-            err_task.abort();
-            if terminated_tree {
-                bail!("Command cancelled by user and process tree terminated")
-            } else {
-                bail!("Command cancelled by user (shell stopped; child processes may still be exiting)")
-            }
+        if stderr_res.is_none() {
+            let _ = tokio::time::timeout(Duration::from_millis(300), &mut err_rx).await;
         }
-        WaitOutcome::TimedOut => {
-            let terminated_tree = in_job && job.as_ref().is_some_and(JobGuard::terminate_all);
-            let _ = child.kill().await;
-            let waited = tokio::time::timeout(Duration::from_secs(2), child.wait())
-                .await
-                .is_ok();
-            out_task.abort();
-            err_task.abort();
-            let stderr = if terminated_tree && waited {
-                "Command timed out after 20 s and all processes were terminated.".to_string()
-            } else {
-                "Command wait timed out after 20 s; shell termination was requested, though child processes may still be running.".to_string()
-            };
-            Ok(CommandOutput {
-                exit_code: -1,
-                stdout: String::new(),
-                stderr,
-            })
+        if terminated_tree {
+            bail!("Command cancelled by user and contained process tree terminated")
+        } else {
+            bail!("Command cancelled by user; process-tree termination could not be confirmed")
         }
     }
+
+    if timed_out {
+        let terminated_tree = job.terminate_all();
+        drop(job);
+        let exited = if exit_code.is_some() {
+            true
+        } else {
+            tokio::time::timeout(Duration::from_secs(2), &mut exit_rx)
+                .await
+                .is_ok()
+        };
+        let (out_bytes, out_drop) = match stdout_res {
+            Some(v) => v,
+            None => tokio::time::timeout(Duration::from_millis(300), &mut out_rx)
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or_default(),
+        };
+        let stderr = if terminated_tree && exited {
+            "Command timed out after 20 s and all contained processes were terminated.".to_string()
+        } else {
+            "Command timed out after 20 s; termination was requested, though cleanup could not be confirmed.".to_string()
+        };
+        return Ok(CommandOutput {
+            exit_code: -1,
+            stdout: format_capped_output(&out_bytes, out_drop),
+            stderr,
+        });
+    }
+
+    // Explicitly terminate/close the job after normal completion too so no stray background
+    // descendants outlive the command.
+    drop(job);
+    let code = exit_code.unwrap_or(Ok(-1))?;
+    let (out_bytes, out_drop) = stdout_res.unwrap_or_default();
+    let (err_bytes, err_drop) = stderr_res.unwrap_or_default();
+    Ok(CommandOutput {
+        exit_code: code,
+        stdout: format_capped_output(&out_bytes, out_drop),
+        stderr: format_capped_output(&err_bytes, err_drop),
+    })
 }
 
 #[cfg(test)]

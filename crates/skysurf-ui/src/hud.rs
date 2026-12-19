@@ -575,10 +575,14 @@ impl<'a> Ctx<'a> {
         self.circle_hit(lx, HudHitAction::Dismiss);
     }
 
-    /// Text pill button: `white` = solid white with dark label, else frosted glass.
-    fn pill_button(
+    /// Text pill button centered vertically on `row_center_y`: `white` = solid white with dark
+    /// label, else frosted glass.
+    fn pill_button_at(
         &mut self,
         lx: f32,
+        row_center_y: f32,
+        hit_top: f32,
+        hit_h: f32,
         label: &str,
         white: bool,
         hovered: bool,
@@ -587,7 +591,7 @@ impl<'a> Ctx<'a> {
         let w = pill_width(self.text, self.s, label);
         let (x, y, pw, ph) = (
             self.g.x(lx),
-            self.g.y(self.h * 0.5 - PILL_H * 0.5),
+            self.g.y(row_center_y - PILL_H * 0.5),
             self.g.p(w),
             self.g.p(PILL_H),
         );
@@ -619,7 +623,7 @@ impl<'a> Ctx<'a> {
         };
         let px = PILL_TEXT_PX * self.s;
         let tw = self.text.measure(FontKind::Bold, px, label);
-        let baseline = self.baseline(FontKind::Bold, px);
+        let baseline = self.g.y(row_center_y) + self.text.cap_height(FontKind::Bold, px) * 0.5;
         self.text.draw(
             &mut self.pm,
             FontKind::Bold,
@@ -629,7 +633,18 @@ impl<'a> Ctx<'a> {
             baseline,
             fg,
         );
-        self.hit(lx, 0.0, w, self.h, action);
+        self.hit(lx, hit_top, w, hit_h, action);
+    }
+
+    fn pill_button(
+        &mut self,
+        lx: f32,
+        label: &str,
+        white: bool,
+        hovered: bool,
+        action: HudHitAction,
+    ) {
+        self.pill_button_at(lx, self.h * 0.5, 0.0, self.h, label, white, hovered, action);
     }
 }
 
@@ -645,16 +660,86 @@ fn controls_width(text: &TextEngine, s: f32, controls: Controls) -> f32 {
     }
 }
 
-/// Planned capsule width (logical px): fixed, widening only for a long confirmation prompt.
-fn plan_width(state: &HudState, text: &TextEngine, s: f32) -> f32 {
+struct LayoutPlan {
+    w: f32,
+    h: f32,
+    corner_r: f32,
+    /// When `Confirming` text does not fit on a single row beside Cancel/Allow within the monitor
+    /// width, holds the complete untruncated wrapped lines rendered above a dedicated button row.
+    confirm_wrapped: Option<Vec<String>>,
+}
+
+const CONFIRM_LINE_H: f32 = 19.0;
+const CONFIRM_TOP_PAD: f32 = 13.0;
+const CONFIRM_BTN_GAP: f32 = 10.0;
+const CONFIRM_BOTTOM_PAD: f32 = 10.0;
+
+/// Plans capsule dimensions bounded by `max_logical_width` (when supplied by the monitor layout).
+/// Normal phases keep the fixed 46px single-row capsule. Confirming prompts stay single-row when
+/// the entire confirmation summary fits cleanly alongside Cancel/Allow, and expand into a full-text
+/// wrapped glass card when longer so command targets, paths, and arguments are never hidden.
+fn plan_layout(
+    state: &HudState,
+    text: &TextEngine,
+    s: f32,
+    max_logical_width: Option<f32>,
+) -> LayoutPlan {
     let controls = controls_for(state.phase);
+    let ctrl_w = controls_width(text, s, controls);
+    let min_w = (PAD_L + ctrl_w + PAD_R + 40.0).max(220.0);
+    let monitor_cap = max_logical_width
+        .filter(|mw| mw.is_finite() && *mw > 0.0)
+        .map(|mw| (mw - HUD_SHADOW_MARGIN * 2.0).max(min_w));
+
     if controls != Controls::Confirming {
-        return HUD_WIDTH;
+        let w = match monitor_cap {
+            Some(cap) => HUD_WIDTH.min(cap).round(),
+            None => HUD_WIDTH,
+        };
+        return LayoutPlan {
+            w,
+            h: HUD_HEIGHT,
+            corner_r: HUD_HEIGHT * 0.5,
+            confirm_wrapped: None,
+        };
     }
-    let tw = text.measure(FontKind::Regular, TEXT_PX * s, &confirm_line(state)) / s;
-    (PAD_L + tw + FIELD_GAP + controls_width(text, s, controls) + PAD_R)
-        .clamp(HUD_WIDTH, HUD_MAX_WIDTH)
-        .round()
+
+    let max_w = match monitor_cap {
+        Some(cap) => HUD_MAX_WIDTH.min(cap).max(min_w).round(),
+        None => HUD_MAX_WIDTH,
+    };
+    let line_text = confirm_line(state);
+    let tw = text.measure(FontKind::Regular, TEXT_PX * s, &line_text) / s;
+    let needed_single_row = (PAD_L + tw + FIELD_GAP + ctrl_w + PAD_R).ceil();
+
+    if needed_single_row <= max_w {
+        let base_w = HUD_WIDTH.min(max_w);
+        return LayoutPlan {
+            w: needed_single_row.clamp(base_w, max_w).round(),
+            h: HUD_HEIGHT,
+            corner_r: HUD_HEIGHT * 0.5,
+            confirm_wrapped: None,
+        };
+    }
+
+    // Expanded wrapped glass card: full width up to monitor cap, zero truncated arguments.
+    let w = max_w;
+    let text_w_px = ((w - PAD_L * 2.0).max(120.0)) * s;
+    let wrapped = text.wrap_untruncated(FontKind::Regular, TEXT_PX * s, &line_text, text_w_px);
+    let line_count = wrapped.len().max(1);
+    let h = (CONFIRM_TOP_PAD
+        + line_count as f32 * CONFIRM_LINE_H
+        + CONFIRM_BTN_GAP
+        + PILL_H
+        + CONFIRM_BOTTOM_PAD)
+        .ceil()
+        .max(HUD_HEIGHT);
+    LayoutPlan {
+        w,
+        h,
+        corner_r: 20.0f32.min(h * 0.5),
+        confirm_wrapped: Some(wrapped),
+    }
 }
 
 /// Draws the clean shadow-free frosted obsidian glass capsule: smoke gradient, aligned top
@@ -781,6 +866,7 @@ pub(crate) fn render_hud(
     bg_cache: &HudBgCache,
     state: &HudState,
     dpi_scale: f32,
+    max_logical_width: Option<f32>,
 ) -> HudRenderOutput {
     if state.phase == HudPhase::Hidden {
         return empty_output();
@@ -790,8 +876,9 @@ pub(crate) fn render_hud(
     } else {
         1.0
     };
-    let w = plan_width(state, text, s);
-    let h = HUD_HEIGHT;
+    let plan = plan_layout(state, text, s, max_logical_width);
+    let w = plan.w;
+    let h = plan.h;
     let total_w = w + HUD_SHADOW_MARGIN * 2.0;
     let total_h = h + HUD_SHADOW_MARGIN * 2.0;
     let pw = (total_w * s).ceil().max(1.0) as u32;
@@ -815,8 +902,8 @@ pub(crate) fn render_hud(
         hits: Vec::with_capacity(3),
         tick: state.tick_ms,
     };
-    // The glass body is identical for every phase: reuse a cached raster so animation frames only
-    // pay for the dynamic content on top.
+    // The glass body is identical for matching dimensions: reuse a cached raster so animation
+    // frames only pay for the dynamic content on top.
     let key = BgKey {
         pw,
         ph,
@@ -833,7 +920,7 @@ pub(crate) fn render_hud(
                 c.g.oy,
                 c.g.p(w),
                 c.g.p(h),
-                c.g.p(h * 0.5),
+                c.g.p(plan.corner_r),
                 s,
             );
             bg_cache.put(key, c.pm.data().to_vec());
@@ -843,54 +930,104 @@ pub(crate) fn render_hud(
     let controls = controls_for(state.phase);
     let cx0 = c.w - PAD_R - controls_width(text, s, controls);
 
-    // Composer field: clicking anywhere on it starts typing (not during a safety confirmation).
-    if controls != Controls::Confirming {
-        c.hit(0.0, 0.0, cx0 - GAP * 0.5, c.h, HudHitAction::OpenTextInput);
-    }
-    c.field(state, PAD_L, cx0 - FIELD_GAP);
+    if let Some(lines) = plan.confirm_wrapped {
+        // Multi-line full-text confirmation card: render every line without truncation, with
+        // Cancel and Allow buttons pinned cleanly along the bottom right.
+        let px = TEXT_PX * s;
+        let cap_h = text.cap_height(FontKind::Regular, px);
+        let color = theme::WHITE.alpha(0.94);
+        let fx0 = c.g.x(PAD_L);
+        let fx1 = c.g.x(c.w - PAD_L);
+        for (idx, line) in lines.iter().enumerate() {
+            let row_mid = CONFIRM_TOP_PAD + idx as f32 * CONFIRM_LINE_H + CONFIRM_LINE_H * 0.5;
+            let baseline = c.g.y(row_mid) + cap_h * 0.5;
+            text.draw_clipped(
+                &mut c.pm,
+                FontKind::Regular,
+                px,
+                line,
+                fx0,
+                baseline,
+                color,
+                fx0,
+                fx1,
+            );
+        }
+        let prompt_id = state.confirm.as_ref().map(|p| p.prompt_id).unwrap_or(0);
+        let btn_center_y = c.h - CONFIRM_BOTTOM_PAD - PILL_H * 0.5;
+        let btn_hit_top = (btn_center_y - PILL_H * 0.5 - 4.0).max(0.0);
+        let btn_hit_h = (c.h - btn_hit_top).max(PILL_H);
+        c.pill_button_at(
+            cx0,
+            btn_center_y,
+            btn_hit_top,
+            btn_hit_h,
+            "Cancel",
+            false,
+            state.hovered == Some(HudHitAction::DenyConfirm(prompt_id)),
+            HudHitAction::DenyConfirm(prompt_id),
+        );
+        let allow_x = c.w - PAD_R - pill_width(text, s, "Allow");
+        c.pill_button_at(
+            allow_x,
+            btn_center_y,
+            btn_hit_top,
+            btn_hit_h,
+            "Allow",
+            true,
+            state.hovered == Some(HudHitAction::AllowConfirm(prompt_id)),
+            HudHitAction::AllowConfirm(prompt_id),
+        );
+    } else {
+        // Composer field: clicking anywhere on it starts typing (not during a safety confirmation).
+        if controls != Controls::Confirming {
+            c.hit(0.0, 0.0, cx0 - GAP * 0.5, c.h, HudHitAction::OpenTextInput);
+        }
+        c.field(state, PAD_L, cx0 - FIELD_GAP);
 
-    match controls {
-        Controls::Normal => {
-            c.mic_button(cx0, state);
-            let primary = cx0 + BTN + GAP;
-            if !state.text_input.is_empty() {
-                c.send_button(
-                    primary,
-                    state.hovered == Some(HudHitAction::SubmitTextInput),
-                );
-            } else if is_busy(state.phase) {
-                c.stop_button(primary, state.hovered == Some(HudHitAction::Stop));
-            } else {
-                c.dismiss_button(primary, state.hovered == Some(HudHitAction::Dismiss));
+        match controls {
+            Controls::Normal => {
+                c.mic_button(cx0, state);
+                let primary = cx0 + BTN + GAP;
+                if !state.text_input.is_empty() {
+                    c.send_button(
+                        primary,
+                        state.hovered == Some(HudHitAction::SubmitTextInput),
+                    );
+                } else if is_busy(state.phase) {
+                    c.stop_button(primary, state.hovered == Some(HudHitAction::Stop));
+                } else {
+                    c.dismiss_button(primary, state.hovered == Some(HudHitAction::Dismiss));
+                }
             }
-        }
-        Controls::Paused => {
-            c.pill_button(
-                cx0,
-                "Resume",
-                true,
-                state.hovered == Some(HudHitAction::PauseOrResume),
-                HudHitAction::PauseOrResume,
-            );
-            c.stop_button(c.w - PAD_R - BTN, state.hovered == Some(HudHitAction::Stop));
-        }
-        Controls::Confirming => {
-            let prompt_id = state.confirm.as_ref().map(|c| c.prompt_id).unwrap_or(0);
-            c.pill_button(
-                cx0,
-                "Cancel",
-                false,
-                state.hovered == Some(HudHitAction::DenyConfirm(prompt_id)),
-                HudHitAction::DenyConfirm(prompt_id),
-            );
-            let allow_x = c.w - PAD_R - pill_width(text, s, "Allow");
-            c.pill_button(
-                allow_x,
-                "Allow",
-                true,
-                state.hovered == Some(HudHitAction::AllowConfirm(prompt_id)),
-                HudHitAction::AllowConfirm(prompt_id),
-            );
+            Controls::Paused => {
+                c.pill_button(
+                    cx0,
+                    "Resume",
+                    true,
+                    state.hovered == Some(HudHitAction::PauseOrResume),
+                    HudHitAction::PauseOrResume,
+                );
+                c.stop_button(c.w - PAD_R - BTN, state.hovered == Some(HudHitAction::Stop));
+            }
+            Controls::Confirming => {
+                let prompt_id = state.confirm.as_ref().map(|c| c.prompt_id).unwrap_or(0);
+                c.pill_button(
+                    cx0,
+                    "Cancel",
+                    false,
+                    state.hovered == Some(HudHitAction::DenyConfirm(prompt_id)),
+                    HudHitAction::DenyConfirm(prompt_id),
+                );
+                let allow_x = c.w - PAD_R - pill_width(text, s, "Allow");
+                c.pill_button(
+                    allow_x,
+                    "Allow",
+                    true,
+                    state.hovered == Some(HudHitAction::AllowConfirm(prompt_id)),
+                    HudHitAction::AllowConfirm(prompt_id),
+                );
+            }
         }
     }
 

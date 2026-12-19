@@ -45,8 +45,9 @@ pub struct ToolCallBadge {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ConfirmPrompt {
     pub id: String,
-    /// Monotonic numeric identity carried by HUD click hit-regions so a late click
-    /// can never approve or deny a replacement confirmation prompt.
+    /// Monotonic numeric identity carried by HUD click hit-regions. A click resolves a
+    /// confirmation only when its input time is not earlier than the render that installed
+    /// the hit regions, so a click made while an earlier prompt was visible is discarded.
     #[serde(default)]
     pub prompt_id: u64,
     pub summary: String,

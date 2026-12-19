@@ -415,9 +415,14 @@ impl AgentAction {
             }
             AgentAction::OpenApp { name_or_path, args } => {
                 if args.is_empty() {
-                    format!("Open app {name_or_path}")
+                    format!("Open app {name_or_path:?}")
                 } else {
-                    format!("Open app {name_or_path} {}", args.join(" "))
+                    let formatted_args = args
+                        .iter()
+                        .map(|a| format!("{a:?}"))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    format!("Open app {name_or_path:?} args=[{formatted_args}]")
                 }
             }
             AgentAction::Click {
@@ -440,12 +445,20 @@ impl AgentAction {
                 }
             }
             AgentAction::TypeText { text, submit } => {
-                let visible = text.replace('\r', "").replace('\n', "\\n");
-                let has_nl = text.contains('\n') || text.contains('\r');
-                if *submit || has_nl {
-                    format!("Type and submit \"{visible}\"")
-                } else {
-                    format!("Type \"{visible}\"")
+                let visible = text.replace('\r', "\\r").replace('\n', "\\n");
+                let pasted = text.chars().count() > 80;
+                let has_lf = text.contains('\n');
+                match (*submit, pasted, has_lf) {
+                    (true, true, _) => format!("Paste and press Enter: \"{visible}\""),
+                    (true, false, _) => format!("Type and press Enter: \"{visible}\""),
+                    (false, true, true) => {
+                        format!("Paste multiline text (no Enter): \"{visible}\"")
+                    }
+                    (false, true, false) => format!("Paste \"{visible}\""),
+                    (false, false, true) => {
+                        format!("Type text with Enter (line break): \"{visible}\"")
+                    }
+                    (false, false, false) => format!("Type \"{visible}\""),
                 }
             }
             AgentAction::PressKeys { keys } => format!("Press keys {keys}"),

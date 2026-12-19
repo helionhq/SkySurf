@@ -471,7 +471,9 @@ impl Config {
         Ok(cfg)
     }
 
-    pub fn load_or_default(explicit_path: Option<&Path>) -> Result<(Self, PathBuf)> {
+    /// Loads the persisted configuration from disk without applying runtime environment
+    /// variable overrides, so saving settings never serializes environment keys back to TOML.
+    pub fn load_persisted_or_default(explicit_path: Option<&Path>) -> Result<(Self, PathBuf)> {
         let path = explicit_path
             .map(PathBuf::from)
             .unwrap_or_else(Self::resolve_path);
@@ -485,8 +487,30 @@ impl Config {
             Config::default()
         };
 
+        // Apply any persisted revocation tombstones written when `config.toml` could not be
+        // replaced during a prior revoke, so revoked devices can never regain access on restart.
+        let revoked_ids = read_revocation_tombstones(&path);
+        if !revoked_ids.is_empty() {
+            cfg.remote
+                .paired_devices
+                .retain(|d| !revoked_ids.iter().any(|r| r == &d.id));
+        }
+
+        Ok((cfg, path))
+    }
+
+    pub fn load_or_default(explicit_path: Option<&Path>) -> Result<(Self, PathBuf)> {
+        let (mut cfg, path) = Self::load_persisted_or_default(explicit_path)?;
         cfg.apply_env_overrides();
         Ok((cfg, path))
+    }
+
+    /// Returns a runtime copy of this persisted configuration with authorized environment
+    /// variable overrides applied.
+    pub fn with_env_overrides(&self) -> Self {
+        let mut runtime = self.clone();
+        runtime.apply_env_overrides();
+        runtime
     }
 
     /// Ensures the multi-provider registry has valid active selections without leaking
@@ -529,25 +553,15 @@ impl Config {
         }
 
         if self.providers.decision_providers.is_empty() {
-            let (id, name, kind) = if !self.decision.enabled {
-                (
-                    "local-only".to_string(),
-                    "Local Heuristics Only".to_string(),
-                    "local_only".to_string(),
-                )
-            } else {
-                (
-                    "subq-default".to_string(),
-                    "SubQ Snap 1.3".to_string(),
-                    "subq".to_string(),
-                )
-            };
+            // Always seed a normal SubQ profile (preserving the separate `decision.enabled` flag)
+            // so a legacy file with `decision.enabled = false` can still be turned back on cleanly.
+            let id = "subq-default".to_string();
             self.providers
                 .decision_providers
                 .push(DecisionProviderProfile {
                     id: id.clone(),
-                    name,
-                    kind,
+                    name: "SubQ Snap 1.3".to_string(),
+                    kind: "subq".to_string(),
                     base_url: self.decision.base_url.clone(),
                     api_key: self.decision.api_key.clone(),
                     model: self.decision.model.clone(),
@@ -568,6 +582,54 @@ impl Config {
             self.remote.device_id = uuid::Uuid::new_v4().to_string();
         }
         self.voice.dictionary = sanitize_keyterms(&self.voice.dictionary);
+    }
+
+    /// When a user explicitly turns on `decision.enabled` while a `local_only` decision profile
+    /// is selected, switches `active_decision_id` to an existing non-`local_only` profile (or
+    /// creates a default SubQ profile) so `apply_active_providers()` does not force SubQ off again.
+    pub fn ensure_decision_profile_selectable_when_enabled(&mut self) {
+        if !self.decision.enabled {
+            return;
+        }
+        let active_is_local_only = self
+            .providers
+            .decision_providers
+            .iter()
+            .find(|p| p.id == self.providers.active_decision_id)
+            .is_some_and(|p| p.kind == "local_only");
+        if !active_is_local_only {
+            return;
+        }
+        if let Some(existing) = self
+            .providers
+            .decision_providers
+            .iter()
+            .find(|p| p.kind != "local_only")
+        {
+            self.providers.active_decision_id = existing.id.clone();
+        } else {
+            let id = "subq-default".to_string();
+            let def = DecisionConfig::default();
+            self.providers
+                .decision_providers
+                .push(DecisionProviderProfile {
+                    id: id.clone(),
+                    name: "SubQ Snap 1.3".to_string(),
+                    kind: "subq".to_string(),
+                    base_url: if self.decision.base_url.trim().is_empty() {
+                        def.base_url
+                    } else {
+                        self.decision.base_url.clone()
+                    },
+                    api_key: self.decision.api_key.clone(),
+                    model: if self.decision.model.trim().is_empty() {
+                        def.model
+                    } else {
+                        self.decision.model.clone()
+                    },
+                });
+            self.providers.active_decision_id = id;
+        }
     }
 
     /// Copies the selected active LLM and Decision profiles into `self.llm` and `self.decision`.
@@ -603,24 +665,39 @@ impl Config {
     }
 
     pub fn apply_env_overrides(&mut self) {
+        // Bind each provider-specific environment key strictly to its authorized endpoint host
+        // so switching to an unrelated custom gateway can never exfiltrate gateway credentials.
+        let llm_host = extract_url_host_lowercase(&self.llm.base_url);
         if self.llm.api_key.trim().is_empty() {
-            if let Ok(val) = std::env::var("AI_GATEWAY_API_KEY")
-                .or_else(|_| std::env::var("VERCEL_AI_GATEWAY_API_KEY"))
-                .or_else(|_| std::env::var("EXPLABS_API_KEY"))
-                .or_else(|_| std::env::var("EXPERIENTIAL_API_KEY"))
+            let env_val = match llm_host.as_deref() {
+                Some("ai-gateway.vercel.sh") => std::env::var("AI_GATEWAY_API_KEY")
+                    .or_else(|_| std::env::var("VERCEL_AI_GATEWAY_API_KEY"))
+                    .ok(),
+                Some("api.experientiallabs.ai") => std::env::var("EXPLABS_API_KEY")
+                    .or_else(|_| std::env::var("EXPERIENTIAL_API_KEY"))
+                    .ok(),
+                _ => None,
+            };
+            if let Some(val) = env_val
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
             {
-                if !val.trim().is_empty() {
-                    self.llm.api_key = val.trim().to_string();
-                }
+                self.llm.api_key = val;
             }
         }
-        if self.decision.api_key.trim().is_empty() {
+
+        let decision_host = extract_url_host_lowercase(&self.decision.base_url);
+        if self.decision.enabled
+            && self.decision.api_key.trim().is_empty()
+            && decision_host.as_deref() == Some("api.subq.ai")
+        {
             if let Ok(val) = std::env::var("SUBQ_API_KEY") {
                 if !val.trim().is_empty() {
                     self.decision.api_key = val.trim().to_string();
                 }
             }
         }
+
         if self.voice.api_key.trim().is_empty() {
             if let Ok(val) = std::env::var("ASSEMBLYAI_API_KEY") {
                 if !val.trim().is_empty() {
@@ -628,14 +705,24 @@ impl Config {
                 }
             }
         }
-        // Mirror env-supplied keys onto the active default provider profiles if blank
+
+        // Mirror env-supplied keys onto the active provider profile ONLY when that profile's own
+        // host matches the authorized endpoint.
         if let Some(p) = self
             .providers
             .llm_providers
             .iter_mut()
             .find(|p| p.id == self.providers.active_llm_id)
         {
-            if p.api_key.trim().is_empty() && !self.llm.api_key.trim().is_empty() {
+            let p_host = extract_url_host_lowercase(&p.base_url);
+            if p.api_key.trim().is_empty()
+                && !self.llm.api_key.trim().is_empty()
+                && p_host == llm_host
+                && matches!(
+                    p_host.as_deref(),
+                    Some("ai-gateway.vercel.sh" | "api.experientiallabs.ai")
+                )
+            {
                 p.api_key = self.llm.api_key.clone();
             }
         }
@@ -645,7 +732,13 @@ impl Config {
             .iter_mut()
             .find(|p| p.id == self.providers.active_decision_id)
         {
-            if p.api_key.trim().is_empty() && !self.decision.api_key.trim().is_empty() {
+            let p_host = extract_url_host_lowercase(&p.base_url);
+            if self.decision.enabled
+                && p.kind != "local_only"
+                && p.api_key.trim().is_empty()
+                && !self.decision.api_key.trim().is_empty()
+                && p_host.as_deref() == Some("api.subq.ai")
+            {
                 p.api_key = self.decision.api_key.clone();
             }
         }
@@ -660,15 +753,40 @@ impl Config {
             }
         }
         let body = toml::to_string_pretty(self).context("Failed serializing Skysurf config")?;
-        // Atomic write via sibling temporary file + rename so partial writes cannot corrupt TOML.
+        // Atomic write via sibling temporary file with restrictive permissions from creation +
+        // RAII cleanup guard so partial write/sync errors never leave temporary files behind.
         let file_name = path
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("config.toml");
         let tmp_path = path.with_file_name(format!(".{file_name}.{}.tmp", uuid::Uuid::new_v4()));
+
+        struct TempFileGuard {
+            path: PathBuf,
+            active: bool,
+        }
+        impl Drop for TempFileGuard {
+            fn drop(&mut self) {
+                if self.active {
+                    let _ = std::fs::remove_file(&self.path);
+                }
+            }
+        }
+
+        let mut guard = TempFileGuard {
+            path: tmp_path.clone(),
+            active: true,
+        };
         {
             use std::io::Write;
-            let mut file = std::fs::File::create(&tmp_path).with_context(|| {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut file = opts.open(&tmp_path).with_context(|| {
                 format!("Failed creating temp config file {}", tmp_path.display())
             })?;
             file.write_all(body.as_bytes()).with_context(|| {
@@ -678,10 +796,64 @@ impl Config {
                 format!("Failed syncing temp config file {}", tmp_path.display())
             })?;
         }
-        if let Err(err) = std::fs::rename(&tmp_path, path) {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(err)
-                .with_context(|| format!("Failed atomically replacing {}", path.display()));
+        std::fs::rename(&tmp_path, path)
+            .with_context(|| format!("Failed atomically replacing {}", path.display()))?;
+        guard.active = false;
+        // Once `config.toml` is durably saved with no remaining tombstoned device IDs,
+        // clean up any fallback revocation tombstone journal.
+        let tombstone_path = revocation_journal_path(path);
+        if tombstone_path.exists() {
+            let revoked = read_revocation_tombstones(path);
+            let still_present = self
+                .remote
+                .paired_devices
+                .iter()
+                .any(|d| revoked.iter().any(|r| r == &d.id));
+            if !still_present {
+                let _ = std::fs::remove_file(&tombstone_path);
+            }
+        }
+        Ok(())
+    }
+
+    /// Persists a revoked device ID into a sibling tombstone journal when `config.toml` itself
+    /// cannot be replaced (for example due to a transient file lock), ensuring the revocation
+    /// still survives a restart.
+    pub fn record_revocation_tombstone(config_path: &Path, device_id: &str) -> Result<()> {
+        let trimmed = device_id.trim();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        let journal = revocation_journal_path(config_path);
+        if let Some(parent) = journal.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        let mut ids = read_revocation_tombstones(config_path);
+        if !ids.iter().any(|id| id == trimmed) {
+            ids.push(trimmed.to_string());
+        }
+        let content = format!("{}\n", ids.join("\n"));
+        let tmp = journal.with_file_name(format!(".revoked.{}.tmp", uuid::Uuid::new_v4()));
+        {
+            use std::io::Write;
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut f = opts.open(&tmp)?;
+            if let Err(e) = f.write_all(content.as_bytes()).and_then(|_| f.sync_all()) {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e.into());
+            }
+        }
+        if let Err(e) = std::fs::rename(&tmp, &journal) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.into());
         }
         Ok(())
     }
@@ -735,6 +907,15 @@ impl Config {
                 "SUBQ_API_KEY / decision.api_key is empty: SubQ Snap 1.3 router/safety gate will fall back to local heuristics.".to_string(),
             );
         }
+        if let Err(e) = validate_provider_base_url(&self.llm.base_url, "llm.base_url") {
+            errors.push(e);
+        }
+        if self.decision.enabled {
+            if let Err(e) = validate_provider_base_url(&self.decision.base_url, "decision.base_url")
+            {
+                errors.push(e);
+            }
+        }
         if !(1..=100).contains(&self.llm.screenshot_jpeg_quality) {
             errors.push("llm.screenshot_jpeg_quality must be in 1..=100".to_string());
         }
@@ -747,6 +928,95 @@ impl Config {
             warnings,
             errors,
         }
+    }
+}
+
+/// Validates a provider endpoint URL without interpolating the raw URL into any error message.
+/// Requires `https://`, except `http://` is permitted strictly for loopback hosts (`localhost`,
+/// `127.0.0.1`, `[::1]`). Rejects missing hosts, whitespace/control chars, and `#` fragments.
+pub fn validate_provider_base_url(raw: &str, field_name: &str) -> std::result::Result<(), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(format!("{field_name} must not be empty"));
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(format!(
+            "{field_name} must not contain whitespace or control characters"
+        ));
+    }
+    if trimmed.contains('#') {
+        return Err(format!("{field_name} must not contain a URL fragment (#)"));
+    }
+    let (scheme, rest) = trimmed
+        .split_once("://")
+        .ok_or_else(|| format!("{field_name} must include an https:// or http:// scheme"))?;
+    let scheme_lc = scheme.to_ascii_lowercase();
+    if scheme_lc != "https" && scheme_lc != "http" {
+        return Err(format!(
+            "{field_name} must use https:// (or http:// on loopback)"
+        ));
+    }
+    let host = extract_host_from_rest(rest)
+        .ok_or_else(|| format!("{field_name} must include a valid hostname"))?;
+    if scheme_lc == "http" && !is_loopback_host(&host) {
+        return Err(format!(
+            "{field_name} must use https:// for non-loopback hosts (plain http:// is allowed only for localhost / 127.0.0.1 / [::1])"
+        ));
+    }
+    Ok(())
+}
+
+/// Extracts the normalized lowercase hostname (without brackets or port) from an HTTP(S) URL.
+pub fn extract_url_host_lowercase(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let (_, rest) = trimmed.split_once("://")?;
+    extract_host_from_rest(rest)
+}
+
+fn extract_host_from_rest(rest: &str) -> Option<String> {
+    let authority = rest.split(['/', '?', '#']).next()?;
+    if authority.is_empty() {
+        return None;
+    }
+    let host_port = match authority.rsplit_once('@') {
+        Some((_, after)) => after,
+        None => authority,
+    };
+    if host_port.is_empty() {
+        return None;
+    }
+    let host = if let Some(after_open) = host_port.strip_prefix('[') {
+        let (ipv6, tail) = after_open.split_once(']')?;
+        if !tail.is_empty() {
+            let port_str = tail.strip_prefix(':')?;
+            if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            port_str.parse::<u16>().ok()?;
+        }
+        ipv6
+    } else if let Some((h, port_str)) = host_port.rsplit_once(':') {
+        if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        port_str.parse::<u16>().ok()?;
+        h
+    } else {
+        host_port
+    };
+    if host.is_empty() {
+        return None;
+    }
+    Some(host.to_ascii_lowercase())
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    if host == "localhost" {
+        return true;
+    }
+    match host.parse::<std::net::IpAddr>() {
+        Ok(ip) => ip.is_loopback(),
+        Err(_) => false,
     }
 }
 
@@ -767,6 +1037,26 @@ fn infer_llm_kind(base_url: &str) -> &'static str {
     } else {
         "custom"
     }
+}
+
+fn revocation_journal_path(config_path: &Path) -> PathBuf {
+    let file_name = config_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("config.toml");
+    config_path.with_file_name(format!(".{file_name}.revoked"))
+}
+
+fn read_revocation_tombstones(config_path: &Path) -> Vec<String> {
+    let path = revocation_journal_path(config_path);
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    raw.lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .collect()
 }
 
 #[cfg(test)]
@@ -911,5 +1201,88 @@ model = "gpt-4o-mini"
         assert_eq!(cfg.llm.base_url, "https://api.openai.com/v1");
         assert_eq!(cfg.llm.api_key, "sk-profile-only");
         assert_eq!(cfg.llm.model, "gpt-4o-mini");
+    }
+
+    #[test]
+    fn legacy_disabled_subq_can_be_reenabled_cleanly() {
+        let raw = r#"
+[decision]
+enabled = false
+base_url = "https://api.subq.ai/v1"
+api_key = "subq-saved"
+model = "subq-snap-1.3"
+"#;
+        let mut cfg = Config::from_toml_str(raw).unwrap();
+        assert!(!cfg.decision.enabled);
+        assert_eq!(cfg.providers.decision_providers[0].kind, "subq");
+        assert_eq!(cfg.providers.decision_providers[0].api_key, "subq-saved");
+
+        // Turning SubQ back on and applying active providers must keep it enabled.
+        cfg.decision.enabled = true;
+        cfg.apply_active_providers();
+        assert!(cfg.decision.enabled);
+        assert_eq!(cfg.decision.api_key, "subq-saved");
+    }
+
+    #[test]
+    fn provider_url_validation_and_env_key_host_binding() {
+        assert!(validate_provider_base_url("https://api.openai.com/v1", "llm.base_url").is_ok());
+        assert!(validate_provider_base_url("http://127.0.0.1:11434/v1", "llm.base_url").is_ok());
+        assert!(validate_provider_base_url("http://localhost:8080/v1", "llm.base_url").is_ok());
+        assert!(validate_provider_base_url("http://[::1]:8080/v1", "llm.base_url").is_ok());
+
+        let err = validate_provider_base_url(
+            "http://example.com/v1?secret=supersecret#frag",
+            "llm.base_url",
+        )
+        .unwrap_err();
+        assert!(err.contains("llm.base_url"));
+        assert!(!err.contains("supersecret"), "error must not echo raw URL");
+
+        let mut cfg = Config::default();
+        cfg.llm.base_url = "http://remote.example/v1".into();
+        let report = cfg.validate(PathBuf::from("test.toml"));
+        assert!(report.errors.iter().any(|e| e.contains("llm.base_url")));
+    }
+
+    #[test]
+    fn revocation_tombstone_survives_restart_and_clears_after_save() {
+        let dir = std::env::temp_dir().join(format!("skysurf-rev-tomb-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.toml");
+
+        let mut cfg = Config::default();
+        cfg.remote.paired_devices.push(PairedDevice {
+            id: "dev-revoked".into(),
+            name: "Old Phone".into(),
+            platform: "ios".into(),
+            token_hash: "abc".into(),
+            paired_at_ms: 1,
+            last_seen_ms: 1,
+        });
+        cfg.remote.paired_devices.push(PairedDevice {
+            id: "dev-keep".into(),
+            name: "New Phone".into(),
+            platform: "android".into(),
+            token_hash: "def".into(),
+            paired_at_ms: 2,
+            last_seen_ms: 2,
+        });
+        cfg.save(&cfg_path).unwrap();
+
+        // Simulate failed `config.toml` overwrite where tombstone journal was persisted instead.
+        Config::record_revocation_tombstone(&cfg_path, "dev-revoked").unwrap();
+        assert!(revocation_journal_path(&cfg_path).exists());
+
+        // Reload on next launch MUST omit the tombstoned device.
+        let (reloaded, _) = Config::load_persisted_or_default(Some(&cfg_path)).unwrap();
+        assert_eq!(reloaded.remote.paired_devices.len(), 1);
+        assert_eq!(reloaded.remote.paired_devices[0].id, "dev-keep");
+
+        // Next clean save removes the tombstone journal automatically.
+        reloaded.save(&cfg_path).unwrap();
+        assert!(!revocation_journal_path(&cfg_path).exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

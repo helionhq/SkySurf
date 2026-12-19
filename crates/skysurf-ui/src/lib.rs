@@ -79,7 +79,25 @@ impl SkysurfRenderer {
         state: &skysurf_core::HudState,
         dpi_scale: f32,
     ) -> HudRenderOutput {
-        hud::render_hud(&self.text, &self.hud_bg, state, dpi_scale)
+        hud::render_hud(&self.text, &self.hud_bg, state, dpi_scale, None)
+    }
+
+    /// Renders the floating HUD pill constrained to `max_logical_width` (for example the active
+    /// monitor's logical width minus edge margins) so wide confirmation cards wrap cleanly and
+    /// never extend off-screen on narrow or high-DPI displays.
+    pub fn render_hud_pill_in_bounds(
+        &self,
+        state: &skysurf_core::HudState,
+        dpi_scale: f32,
+        max_logical_width: f32,
+    ) -> HudRenderOutput {
+        hud::render_hud(
+            &self.text,
+            &self.hud_bg,
+            state,
+            dpi_scale,
+            Some(max_logical_width),
+        )
     }
 
     /// Renders the full-screen transparent overlay (`width × height` physical pixels).

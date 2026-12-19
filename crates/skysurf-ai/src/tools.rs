@@ -136,14 +136,16 @@ fn def_press_keys() -> Value {
 fn def_scroll() -> Value {
     tool(
         "scroll",
-        &format!("Scroll the mouse wheel over a position. {GRID_NOTE}"),
+        &format!(
+            "Scroll the mouse wheel. Provide both `x` and `y` to scroll over a specific target, or omit both to scroll under the current pointer. {GRID_NOTE}"
+        ),
         json!({
-            "x": coord("Horizontal position to scroll over, 0..1000."),
-            "y": coord("Vertical position to scroll over, 0..1000."),
+            "x": coord("Optional horizontal position to scroll over, 0..1000 (must be paired with `y`)."),
+            "y": coord("Optional vertical position to scroll over, 0..1000 (must be paired with `x`)."),
             "delta_y": { "type": "integer", "description": "Wheel notches: positive scrolls up, negative scrolls down (e.g. -5)." },
             "delta_x": { "type": "integer", "description": "Horizontal notches: positive scrolls right, negative left (default 0)." },
         }),
-        &["x", "y", "delta_y"],
+        &["delta_y"],
     )
 }
 
@@ -841,9 +843,17 @@ pub fn parse_tool_call_to_action(name: &str, arguments_json: &str) -> Result<Age
                     _ => {}
                 }
             }
+            let x = a.opt_coord(&["x"])?;
+            let y = a.opt_coord(&["y"])?;
+            if x.is_some() != y.is_some() {
+                return Err(bad(
+                    tool,
+                    "provide both `x` and `y` coordinates or omit both to scroll at the current pointer",
+                ));
+            }
             AgentAction::Scroll {
-                x: a.opt_coord(&["x"])?,
-                y: a.opt_coord(&["y"])?,
+                x,
+                y,
                 delta_y: delta_y
                     .ok_or_else(|| bad(tool, "missing required `delta_y`"))?
                     .clamp(-100, 100) as i32,

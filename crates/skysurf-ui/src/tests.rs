@@ -911,6 +911,52 @@ fn text_engine_measures_truncates_and_caches() {
             "unmapped glyph {ch:?} should render visibly"
         );
     }
+
+    // Kerning in ellipsize_middle and ellipsize_start must never exceed max_w.
+    let kern_sample = format!(
+        "Confirm: Run powershell: {}{}",
+        "x".repeat(100),
+        "r\u{2019}".repeat(80)
+    );
+    let mid = t.ellipsize_middle(crate::text::FontKind::Regular, 14.0, &kern_sample, 100.0);
+    assert!(
+        t.measure(crate::text::FontKind::Regular, 14.0, &mid) <= 100.0 + 1e-3,
+        "ellipsize_middle exceeded max_w: {}",
+        t.measure(crate::text::FontKind::Regular, 14.0, &mid)
+    );
+    let start = t.ellipsize_start(crate::text::FontKind::Regular, 14.0, &kern_sample, 100.0);
+    assert!(
+        t.measure(crate::text::FontKind::Regular, 14.0, &start) <= 100.0 + 1e-3,
+        "ellipsize_start exceeded max_w: {}",
+        t.measure(crate::text::FontKind::Regular, 14.0, &start)
+    );
+}
+
+#[test]
+fn confirmation_wraps_and_respects_monitor_width_bound() {
+    let r = SkysurfRenderer::new();
+    let mut st = sample_state(HudPhase::Confirming);
+    if let Some(c) = &mut st.confirm {
+        c.summary = "Run powershell: Remove-Item -Recurse -Force \"C:\\Users\\demo\\Documents\\VeryLongArchiveDirectory\\Nested\\target-file.zip\" -Confirm:$false".into();
+    }
+    // Simulate a 1080px-wide monitor at 200% DPI (540 logical px, leaving 516 logical px max).
+    let out = r.render_hud_pill_in_bounds(&st, 2.0, 516.0);
+    assert!(
+        out.logical_width <= 516,
+        "confirm HUD logical width {} must fit within 516",
+        out.logical_width
+    );
+    assert!(
+        out.logical_height > (HUD_HEIGHT + HUD_SHADOW_MARGIN * 2.0) as u32,
+        "long confirmation should expand vertically instead of truncating arguments"
+    );
+    for hr in &out.hit_regions {
+        assert!(
+            hr.rect.x + hr.rect.width <= out.surface.width as f32 + 1.0,
+            "control hit region {:?} must stay inside rendered surface",
+            hr.action
+        );
+    }
 }
 
 #[test]

@@ -14,15 +14,16 @@ use windows::Win32::Graphics::Gdi::{
     SelectObject, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION,
     DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ,
 };
+use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DefWindowProcW, GetCursorPos, GetForegroundWindow, GetWindowLongPtrW, LoadCursorW, SetCursor,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_EXSTYLE, HTTRANSPARENT, HWND_TOPMOST,
-    IDC_ARROW, IDC_HAND, IDC_IBEAM, MA_ACTIVATE, MA_NOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WM_CHAR, WM_LBUTTONDOWN, WM_MOUSEACTIVATE,
-    WM_MOUSEMOVE, WM_NCHITTEST, WM_SETCURSOR, WS_EX_NOACTIVATE,
+    DefWindowProcW, GetCursorPos, GetForegroundWindow, GetMessageTime, GetWindowLongPtrW,
+    LoadCursorW, SetCursor, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_EXSTYLE,
+    HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_IBEAM, MA_ACTIVATE, MA_NOACTIVATE,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WM_CHAR,
+    WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCHITTEST, WM_SETCURSOR, WS_EX_NOACTIVATE,
 };
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -211,8 +212,14 @@ pub struct HudWindow {
     pub hwnd: HWND,
     surface: RefCell<Option<LayeredSurface>>,
     hits: RefCell<Vec<HitRegion>>,
+    /// `GetTickCount()` timestamp recorded when `hits` were installed, used to discard
+    /// confirmation clicks whose `GetMessageTime()` predates the currently visible hit regions.
+    hits_installed_ms: Cell<u32>,
     visible: Cell<bool>,
     text_mode: Cell<bool>,
+    /// True once initial foreground focus has been acquired for the current text-input session;
+    /// prevents stealing focus back if the user deliberately switches to another application.
+    text_focus_acquired: Cell<bool>,
     prev_foreground: Cell<isize>,
     pending_high: Cell<u16>,
     transition: Cell<HudTransition>,
@@ -228,8 +235,10 @@ impl HudWindow {
             hwnd,
             surface: RefCell::new(None),
             hits: RefCell::new(Vec::new()),
+            hits_installed_ms: Cell::new(0),
             visible: Cell::new(false),
             text_mode: Cell::new(false),
+            text_focus_acquired: Cell::new(false),
             prev_foreground: Cell::new(0),
             pending_high: Cell::new(0),
             transition: Cell::new(HudTransition::Hidden),
@@ -258,7 +267,9 @@ impl HudWindow {
         edge_margin_px: i32,
         now_ms: u64,
     ) -> bool {
-        let out = renderer.render_hud_pill(state, mon.dpi_scale);
+        let dpi = mon.dpi_scale.max(0.5);
+        let max_logical_w = ((mon.work_area.width as f32 / dpi) - 24.0).max(260.0);
+        let out = renderer.render_hud_pill_in_bounds(state, mon.dpi_scale, max_logical_w);
         let (w, h) = (out.surface.width as i32, out.surface.height as i32);
         if w <= 1 && h <= 1 {
             return self.animate_hide(now_ms);
@@ -293,11 +304,13 @@ impl HudWindow {
         self.last_alpha.set(alpha_f);
 
         // The rendered surface includes a transparent shadow margin; anchor the visible pill
-        // `edge_margin_px` from the work-area edge, plus smooth entrance vertical offset.
+        // `edge_margin_px` from the work-area edge, clamped inside the selected monitor work area.
         let shadow = (skysurf_ui::HUD_SHADOW_MARGIN * mon.dpi_scale).round() as i32;
         let margin = (edge_margin_px.max(0) as f32 * mon.dpi_scale).round() as i32;
         let wa = mon.work_area;
-        let base_x = mon.bounds.x + (mon.bounds.width - w) / 2;
+        let centered_x = wa.x + (wa.width - w) / 2;
+        let max_x = (wa.x + wa.width - w).max(wa.x);
+        let base_x = centered_x.clamp(wa.x, max_x);
         let base_y = match state.position {
             BarPosition::Top => wa.y + margin - shadow,
             BarPosition::Bottom => wa.y + wa.height - margin - h + shadow,
@@ -323,6 +336,7 @@ impl HudWindow {
             return false;
         }
         *self.hits.borrow_mut() = out.hit_regions;
+        self.hits_installed_ms.set(unsafe { GetTickCount() });
         if !self.visible.get() {
             unsafe {
                 let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
@@ -413,11 +427,11 @@ impl HudWindow {
     }
 
     /// Makes the HUD focusable (and focused) while typing; otherwise it never takes focus.
-    /// Commits `text_mode = true` only after foreground activation succeeds so a failed
-    /// focus attempt can retry on the next refresh.
+    /// Retries if initial foreground acquisition fails, but once focus is established for this
+    /// typing session, deliberately switching to another application will NOT have focus stolen back.
     pub fn set_text_input(&self, on: bool) {
         if on {
-            if self.text_mode.get() && unsafe { GetForegroundWindow() } == self.hwnd {
+            if self.text_focus_acquired.get() {
                 return;
             }
             self.pending_high.set(0);
@@ -431,13 +445,18 @@ impl HudWindow {
                 SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, ex & !na);
                 let focused = crate::os_actions::force_foreground(self.hwnd);
                 let _ = SetFocus(self.hwnd);
-                self.text_mode.set(focused);
+                self.text_mode.set(true);
+                self.text_focus_acquired.set(focused);
             }
         } else {
-            if !self.text_mode.get() && self.prev_foreground.get() == 0 {
+            if !self.text_mode.get()
+                && !self.text_focus_acquired.get()
+                && self.prev_foreground.get() == 0
+            {
                 return;
             }
             self.text_mode.set(false);
+            self.text_focus_acquired.set(false);
             self.pending_high.set(0);
             unsafe {
                 let ex = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE);
@@ -539,7 +558,19 @@ pub unsafe extern "system" fn hud_wndproc(
         WM_LBUTTONDOWN => {
             let (x, y) = lparam_point(lparam);
             if let Some(action) = hud.hit_test(x, y) {
-                ui.shared.emit(ShellEvent::HudHit(action));
+                let is_confirm = matches!(
+                    action,
+                    skysurf_core::HudHitAction::AllowConfirm(_)
+                        | skysurf_core::HudHitAction::DenyConfirm(_)
+                );
+                let predates_render = is_confirm && {
+                    let click_time = GetMessageTime() as u32;
+                    let installed = hud.hits_installed_ms.get();
+                    (click_time.wrapping_sub(installed) as i32) < 0
+                };
+                if !predates_render {
+                    ui.shared.emit(ShellEvent::HudHit(action));
+                }
             } else if hud.text_mode.get() {
                 let _ = SetFocus(hwnd);
             }

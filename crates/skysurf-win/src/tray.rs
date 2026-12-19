@@ -440,69 +440,87 @@ pub fn unregister_hotkeys(ctrl: HWND) {
 }
 
 /// (Re-)registers the voice and text hotkeys from `config`.
-/// If the configured primary voice hotkey is already claimed by another Windows app
-/// (for example PowerToys Run on Alt+Space), automatically tries safe fallbacks that
-/// do not collide with the configured text hotkey.
+/// Order:
+/// 1. Configured primary voice hotkey first (so if both bindings share a chord, primary voice wins).
+/// 2. Configured text hotkey second (so no voice fallback can ever steal the text chord).
+/// 3. Safe voice fallbacks only if the primary voice hotkey was already taken by another app.
 pub fn register_hotkeys(ctrl: HWND, config: &Config) {
     unregister_hotkeys(ctrl);
 
+    let voice_raw = config.hotkeys.voice_toggle.as_str();
     let text_raw = config.hotkeys.text_input.as_str();
+    let parsed_voice = HotkeySpec::parse(voice_raw).ok();
     let parsed_text = HotkeySpec::parse(text_raw).ok();
-    if let Some(ref spec) = parsed_text {
+
+    let mut voice_registered = false;
+    if let Some(ref spec) = parsed_voice {
         unsafe {
-            if let Err(e) = RegisterHotKey(ctrl, HOTKEY_TEXT, modifiers(spec), spec.vk_code) {
-                tracing::warn!(
-                    "could not register text hotkey '{text_raw}' (in use by another app?): {e}"
-                );
-            } else {
-                *EFFECTIVE_TEXT_HOTKEY.lock() = Some(text_raw.to_string());
-                tracing::info!("registered text hotkey '{text_raw}'");
+            match RegisterHotKey(ctrl, HOTKEY_VOICE, modifiers(spec), spec.vk_code) {
+                Ok(()) => {
+                    tracing::info!("registered voice hotkey '{voice_raw}'");
+                    *EFFECTIVE_VOICE_HOTKEY.lock() = Some(voice_raw.to_string());
+                    voice_registered = true;
+                }
+                Err(e) => {
+                    tracing::warn!("could not register voice hotkey '{voice_raw}': {e}");
+                }
+            }
+        }
+    } else {
+        tracing::warn!("invalid voice hotkey '{voice_raw}'");
+    }
+
+    if let Some(ref spec) = parsed_text {
+        if voice_registered
+            && parsed_voice
+                .as_ref()
+                .is_some_and(|v| same_hotkey_binding(v, spec))
+        {
+            tracing::warn!(
+                "text hotkey '{text_raw}' matches voice hotkey '{voice_raw}'; keeping primary voice binding"
+            );
+        } else {
+            unsafe {
+                if let Err(e) = RegisterHotKey(ctrl, HOTKEY_TEXT, modifiers(spec), spec.vk_code) {
+                    tracing::warn!(
+                        "could not register text hotkey '{text_raw}' (in use by another app?): {e}"
+                    );
+                } else {
+                    *EFFECTIVE_TEXT_HOTKEY.lock() = Some(text_raw.to_string());
+                    tracing::info!("registered text hotkey '{text_raw}'");
+                }
             }
         }
     } else {
         tracing::warn!("invalid text hotkey '{text_raw}'");
     }
 
-    let voice_candidates = [
-        config.hotkeys.voice_toggle.as_str(),
-        "Alt+Shift+Space",
-        "Ctrl+Shift+Space",
-    ];
-    let mut voice_registered = false;
-    for (idx, raw) in voice_candidates.iter().enumerate() {
-        match HotkeySpec::parse(raw) {
-            Ok(spec) => {
+    if !voice_registered {
+        for raw in ["Alt+Shift+Space", "Ctrl+Shift+Space"] {
+            if let Ok(spec) = HotkeySpec::parse(raw) {
                 // Never claim the user's configured text hotkey as a voice fallback.
-                if idx > 0
-                    && parsed_text
-                        .as_ref()
-                        .is_some_and(|t| same_hotkey_binding(&spec, t))
+                if parsed_text
+                    .as_ref()
+                    .is_some_and(|t| same_hotkey_binding(&spec, t))
                 {
                     continue;
                 }
                 unsafe {
                     match RegisterHotKey(ctrl, HOTKEY_VOICE, modifiers(&spec), spec.vk_code) {
                         Ok(()) => {
-                            if idx > 0 {
-                                tracing::warn!(
-                                    "primary hotkey '{}' was busy; registered fallback '{}'",
-                                    config.hotkeys.voice_toggle,
-                                    raw
-                                );
-                            } else {
-                                tracing::info!("registered voice hotkey '{}'", raw);
-                            }
-                            *EFFECTIVE_VOICE_HOTKEY.lock() = Some((*raw).to_string());
+                            tracing::warn!(
+                                "primary hotkey '{voice_raw}' was busy; registered fallback '{raw}'"
+                            );
+                            *EFFECTIVE_VOICE_HOTKEY.lock() = Some(raw.to_string());
                             voice_registered = true;
                             break;
                         }
                         Err(e) => {
-                            tracing::warn!("could not register voice hotkey '{raw}': {e}");
+                            tracing::warn!("could not register voice fallback '{raw}': {e}");
                         }
                     }
                 }
             }
-            Err(e) => tracing::warn!("invalid voice hotkey '{raw}': {e}"),
         }
     }
     if !voice_registered {

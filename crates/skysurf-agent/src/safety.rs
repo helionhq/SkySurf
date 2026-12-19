@@ -192,31 +192,67 @@ const REVIEW_CLICK_WORDS: &[&str] = &[
     "reset", "clear", "ok", "yes", "allow", "grant", "accept",
 ];
 
-const DESTRUCTIVE_TEXT_PATTERNS: &[&str] = &[
+const DESTRUCTIVE_CMD_TOKENS: &[&str] = &[
     "remove-item",
-    "rm ",
-    "rm -",
-    "del ",
-    "del/",
-    "erase ",
+    "rm",
+    "del",
+    "erase",
     "rmdir",
-    "rd ",
-    "format-",
-    "format ",
+    "rd",
+    "format",
+    "format-volume",
     "clear-disk",
     "stop-computer",
     "restart-computer",
     "shutdown",
-    "reg delete",
     "taskkill",
     "stop-process",
     "set-executionpolicy",
+    "diskpart",
+];
+
+const DESTRUCTIVE_MULTIWORD_PATTERNS: &[&str] = &[
+    "reg delete",
     "net user",
     "cipher /w",
-    "diskpart",
     "drop table",
     "drop database",
 ];
+
+/// Returns true only when `text` contains a destructive shell command at a command-token
+/// boundary (not as an accidental substring inside ordinary words like `"board meeting"`).
+fn contains_destructive_command(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    for segment in lower.split(['\n', '\r', ';', '|', '&', '`']) {
+        let mut s = segment.trim();
+        // Strip leading subshell / prompt markers (`$(`, `(`, `&`, `.`)
+        s = s.trim_start_matches(['(', '$', ' ']);
+        if s.is_empty() {
+            continue;
+        }
+        if DESTRUCTIVE_MULTIWORD_PATTERNS
+            .iter()
+            .any(|pat| s.starts_with(pat) || s.contains(&format!(" {pat}")))
+        {
+            return true;
+        }
+        // Extract the leading command token up to whitespace or switch delimiter (`/` or `-` for `del/`).
+        let token_end = s
+            .find(|c: char| c.is_whitespace() || c == '/')
+            .unwrap_or(s.len());
+        let first_tok = &s[..token_end];
+        let cmd_name = first_tok
+            .rsplit(['\\', '/'])
+            .next()
+            .unwrap_or(first_tok)
+            .strip_suffix(".exe")
+            .unwrap_or(first_tok);
+        if DESTRUCTIVE_CMD_TOKENS.contains(&cmd_name) {
+            return true;
+        }
+    }
+    false
+}
 
 /// Finds the closest trusted UIA element whose bounding box covers `(x, y)` (or center within 18 grid units).
 fn find_trusted_ui_target(ui_elements: &[UiElement], x: f32, y: f32) -> Option<&UiElement> {
@@ -279,8 +315,8 @@ fn quick_heuristic_risk(
 
         AgentAction::OpenApp { name_or_path, args } => {
             if is_shell_interpreter_app(name_or_path) {
-                let joined = format!("{name_or_path} {}", args.join(" ")).to_ascii_lowercase();
-                if DESTRUCTIVE_TEXT_PATTERNS.iter().any(|p| joined.contains(p)) {
+                let joined = format!("{name_or_path} {}", args.join(" "));
+                if contains_destructive_command(&joined) {
                     return LocalRisk::DefinitelyHigh(format!(
                         "Destructive interpreter launch: {name_or_path} {}",
                         args.join(" ")
@@ -377,16 +413,24 @@ fn quick_heuristic_risk(
         AgentAction::TypeText { text, submit } => {
             let submits = *submit || text.contains('\n') || text.contains('\r');
             if submits {
-                let lower = text.to_ascii_lowercase();
-                if DESTRUCTIVE_TEXT_PATTERNS.iter().any(|p| lower.contains(p)) {
-                    return LocalRisk::DefinitelyHigh(format!(
-                        "Potentially destructive submitted input: \"{}\"",
+                if is_terminal_window(active_window) {
+                    if contains_destructive_command(text) {
+                        return LocalRisk::DefinitelyHigh(format!(
+                            "Potentially destructive terminal command: \"{}\"",
+                            text.replace('\r', "").replace('\n', "\\n")
+                        ));
+                    }
+                    return LocalRisk::NeedsReview(format!(
+                        "Submitting command in terminal window: \"{}\"",
                         text.replace('\r', "").replace('\n', "\\n")
                     ));
                 }
-                if is_terminal_window(active_window) {
+                // Outside a known non-terminal window (unknown foreground window), route
+                // command-boundary destructive strings through review rather than ignoring them,
+                // while ordinary browser/editor text like "board meeting" stays AlwaysSafe.
+                if active_window.is_none() && contains_destructive_command(text) {
                     return LocalRisk::NeedsReview(format!(
-                        "Submitting command in terminal window: \"{}\"",
+                        "Command-like submitted input with unknown active window: \"{}\"",
                         text.replace('\r', "").replace('\n', "\\n")
                     ));
                 }
@@ -397,8 +441,7 @@ fn quick_heuristic_risk(
         AgentAction::Drag { .. } => LocalRisk::AlwaysSafe,
 
         AgentAction::RunCommand { command, .. } => {
-            let lower = command.to_ascii_lowercase();
-            if DESTRUCTIVE_TEXT_PATTERNS.iter().any(|p| lower.contains(p)) {
+            if contains_destructive_command(command) {
                 LocalRisk::DefinitelyHigh(format!("Destructive shell command: `{command}`"))
             } else if is_strictly_readonly_shell_command(command) {
                 LocalRisk::AlwaysSafe
@@ -550,27 +593,34 @@ mod tests {
                 .require_confirmation
         );
 
-        // Short destructive TypeText with submit or embedded newline requires confirmation.
-        let short_del = AgentAction::TypeText {
-            text: "del /f C:\\x".into(),
+        // Ordinary browser search text containing "rd " inside "board meeting" must stay safe.
+        let browser = WindowInfo {
+            hwnd: 2,
+            title: "Chrome".into(),
+            process_name: "chrome.exe".into(),
+            bounds: Rect::new(0, 0, 1280, 720),
+            is_foreground: true,
+            is_minimized: false,
+        };
+        let board_meeting = AgentAction::TypeText {
+            text: "board meeting".into(),
             submit: true,
         };
         assert!(
-            evaluate_action_safety("type", &short_del, None, &[], None, &cfg, None)
-                .await
-                .require_confirmation
-        );
-        let nl_del = AgentAction::TypeText {
-            text: "rm -rf /\n".into(),
-            submit: false,
-        };
-        assert!(
-            evaluate_action_safety("type", &nl_del, None, &[], None, &cfg, None)
-                .await
-                .require_confirmation
+            !evaluate_action_safety(
+                "search",
+                &board_meeting,
+                None,
+                &[],
+                Some(&browser),
+                &cfg,
+                None
+            )
+            .await
+            .require_confirmation
         );
 
-        // Terminal window submission requires confirmation.
+        // Short destructive TypeText with submit or embedded newline in terminal requires confirmation.
         let term = WindowInfo {
             hwnd: 1,
             title: "Command Prompt".into(),
@@ -579,6 +629,25 @@ mod tests {
             is_foreground: true,
             is_minimized: false,
         };
+        let short_del = AgentAction::TypeText {
+            text: "del /f C:\\x".into(),
+            submit: true,
+        };
+        assert!(
+            evaluate_action_safety("type", &short_del, None, &[], Some(&term), &cfg, None)
+                .await
+                .require_confirmation
+        );
+        let nl_del = AgentAction::TypeText {
+            text: "rm -rf /\n".into(),
+            submit: false,
+        };
+        assert!(
+            evaluate_action_safety("type", &nl_del, None, &[], Some(&term), &cfg, None)
+                .await
+                .require_confirmation
+        );
+
         let term_cmd = AgentAction::TypeText {
             text: "whoami".into(),
             submit: true,

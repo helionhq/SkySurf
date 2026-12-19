@@ -19,7 +19,7 @@ use skysurf_core::{
     ScreenFrame, UiElement, WindowCommand, WindowInfo,
 };
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicIsize, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
@@ -56,6 +56,8 @@ pub(crate) struct Shared {
     /// Active physical coordinate bounds (either the full monitor or a zoomed crop committed
     /// by the current run).
     pub active_capture_bounds: Mutex<Option<Rect>>,
+    /// Display epoch recorded when `capture_screen` last completed a valid frame.
+    pub last_capture_epoch: AtomicU64,
     /// Whether Skysurf's HUD/overlay is currently on screen.
     pub own_ui_visible: Arc<AtomicBool>,
     pub capture: CaptureWorker,
@@ -180,6 +182,7 @@ impl WinPlatformBackend {
             pending_settings: Mutex::new(None),
             active_monitor: Mutex::new(None),
             active_capture_bounds: Mutex::new(None),
+            last_capture_epoch: AtomicU64::new(0),
             own_ui_visible,
             capture: capture_worker,
             uia: UiaWorker::new(),
@@ -356,6 +359,9 @@ impl WinPlatformBackend {
                 self.check_mouse_takeover(expected)?;
                 input::move_abs(&mapper, px, py)?;
                 expected = (px, py);
+                // Keep last_agent_pos current after every injected step so a mid-glide
+                // cancellation never leaves a stale baseline for a replacement run.
+                sh.last_agent_pos.store(pack(px, py), Ordering::Release);
             }
             let (cx, cy) = ov_mapper.physical_to_norm(px, py);
             let mut ov = sh.overlay.lock();
@@ -416,7 +422,7 @@ impl WinPlatformBackend {
         self.check_not_cancelled()?;
         let owner_raw = self.shared.clipboard_owner_isize()?;
         let saved = os_actions::get_clipboard().ok();
-        os_actions::set_clipboard(hwnd_from(owner_raw), text)?;
+        let staged_seq = os_actions::set_clipboard_returning_seq(hwnd_from(owner_raw), text)?;
         tokio::time::sleep(Duration::from_millis(30)).await;
         let res = if self.shared.is_action_cancelled() {
             Err(anyhow!("Action cancelled"))
@@ -426,7 +432,12 @@ impl WinPlatformBackend {
         // Give the target time to read the clipboard before restoring it.
         tokio::time::sleep(Duration::from_millis(180)).await;
         if let Some(prev) = saved.filter(|s| !s.is_empty()) {
-            if let Err(e) = os_actions::set_clipboard(hwnd_from(owner_raw), &prev) {
+            // Restore previous clipboard ONLY if no other application/user modified it since staging.
+            if let Err(e) = os_actions::restore_clipboard_if_seq_matches(
+                hwnd_from(owner_raw),
+                staged_seq,
+                &prev,
+            ) {
                 tracing::debug!("failed to restore clipboard: {e}");
             }
         }
@@ -443,20 +454,32 @@ impl PlatformBackend for WinPlatformBackend {
         region: Option<[f32; 4]>,
     ) -> Result<ScreenFrame> {
         let sh = &self.shared;
+        let display_epoch = sh.capture.current_display_epoch();
         let hmon = capture::active_monitor_handle();
         let bounds = capture::monitor_info(hmon).bounds;
+        if sh.capture.current_display_epoch() != display_epoch {
+            bail!("display layout changed while reading monitor bounds");
+        }
         // Do NOT mutate active_monitor here: a cancelled run's recapture must not overwrite
         // the monitor used by a replacement run. The engine commits accepted capture bounds
         // via `commit_capture_bounds`.
-        sh.capture
+        let frame = sh
+            .capture
             .capture(CaptureParams {
                 hmon,
                 monitor_bounds: bounds,
+                display_epoch,
                 max_dim,
                 jpeg_quality,
                 region,
             })
-            .await
+            .await?;
+        if sh.capture.current_display_epoch() != display_epoch {
+            bail!("display layout changed while screenshot was in flight");
+        }
+        sh.last_capture_epoch
+            .store(display_epoch, Ordering::Release);
+        Ok(frame)
     }
 
     fn active_monitor(&self) -> MonitorInfo {
@@ -610,20 +633,18 @@ impl PlatformBackend for WinPlatformBackend {
         self.check_not_cancelled()?;
         let expected = match (nx, ny) {
             (Some(x), Some(y)) => {
-                let pos = self
-                    .glide(x, y, true, None, (self.glide_ms() / 2).max(60))
-                    .await?;
-                Some(pos)
+                self.glide(x, y, true, None, (self.glide_ms() / 2).max(60))
+                    .await?
             }
-            _ => None, // Send wheel input directly at the current OS pointer without moving it.
+            // Send wheel input directly at the current OS pointer without moving it,
+            // recording its starting position so mid-scroll user movement still pauses.
+            _ => input::cursor_pos(),
         };
         for (delta, horizontal) in [(delta_y, false), (delta_x, true)] {
             let notches = delta.clamp(-50, 50);
             for _ in 0..notches.unsigned_abs() {
                 self.check_not_cancelled()?;
-                if let Some(exp) = expected {
-                    self.check_mouse_takeover(exp)?;
-                }
+                self.check_mouse_takeover(expected)?;
                 input::wheel(notches.signum() * input::WHEEL_DELTA, horizontal)?;
                 tokio::time::sleep(Duration::from_millis(14)).await;
             }
@@ -697,6 +718,29 @@ impl PlatformBackend for WinPlatformBackend {
         if annotation.created_at_ms == 0 {
             annotation.created_at_ms = now_epoch_ms();
         }
+        // Transform annotation anchors, endpoints, and dimensions from the active capture grid
+        // to the full-monitor overlay grid when a sub-rect capture grid is active (identity in
+        // the full-monitor case).
+        let cap_bounds = self.shared.coord_bounds();
+        let mon_bounds = self.shared.coord_monitor().1;
+        if cap_bounds != mon_bounds && mon_bounds.width > 0 && mon_bounds.height > 0 {
+            let cap_mapper = self.shared.mapper();
+            let ov_mapper = self.shared.overlay_mapper();
+            let (px, py) = cap_mapper.norm_to_physical(annotation.x, annotation.y);
+            let (ox, oy) = ov_mapper.physical_to_norm(px, py);
+            annotation.x = ox;
+            annotation.y = oy;
+            if let (Some(tx), Some(ty)) = (annotation.to_x, annotation.to_y) {
+                let (ptx, pty) = cap_mapper.norm_to_physical(tx, ty);
+                let (otx, oty) = ov_mapper.physical_to_norm(ptx, pty);
+                annotation.to_x = Some(otx);
+                annotation.to_y = Some(oty);
+            }
+            let sx = cap_bounds.width as f32 / mon_bounds.width as f32;
+            let sy = cap_bounds.height as f32 / mon_bounds.height as f32;
+            annotation.width *= sx;
+            annotation.height *= sy;
+        }
         {
             let mut ov = self.shared.overlay.lock();
             ov.annotations.retain(|a| a.id != annotation.id);
@@ -731,15 +775,24 @@ impl PlatformBackend for WinPlatformBackend {
     }
 
     fn set_action_cancel(&self, cancel: Option<Arc<AtomicBool>>) {
+        // Reset agent pointer baseline whenever installing or clearing a run so a replacement
+        // run never compares against a prior run's interrupted glide target.
+        self.shared.last_agent_pos.store(NO_POS, Ordering::Release);
         *self.shared.action_cancel.lock() = cancel;
     }
 
     fn reset_coord_context(&self) {
+        self.shared.last_agent_pos.store(NO_POS, Ordering::Release);
         *self.shared.active_monitor.lock() = None;
         *self.shared.active_capture_bounds.lock() = None;
     }
 
     fn commit_capture_bounds(&self, bounds: Rect) {
+        // Ignore stale bounds if a display layout change occurred since the capture completed.
+        let live_epoch = self.shared.capture.current_display_epoch();
+        if self.shared.last_capture_epoch.load(Ordering::Acquire) != live_epoch {
+            return;
+        }
         let hmon = capture::monitor_handle_for_rect(bounds);
         let mon_bounds = capture::monitor_info(hmon).bounds;
         *self.shared.active_monitor.lock() = Some((hmon, mon_bounds));

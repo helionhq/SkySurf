@@ -260,17 +260,19 @@ impl VoiceSessionHandle {
         drop(control_tx);
     }
 
-    /// Gracefully terminates the session within `timeout`, aborting the transport task if it stalls.
+    /// Gracefully terminates the session within a single shared `timeout` deadline,
+    /// aborting the transport task if enqueueing or teardown exceeds the deadline.
     pub async fn shutdown(self, timeout: Duration) {
         let VoiceSessionHandle {
             control_tx,
             mut task,
         } = self;
-        let sent = tokio::time::timeout(timeout, control_tx.send(Control::Terminate))
+        let deadline = tokio::time::Instant::now() + timeout;
+        let sent = tokio::time::timeout_at(deadline, control_tx.send(Control::Terminate))
             .await
             .is_ok_and(|r| r.is_ok());
         if sent {
-            if tokio::time::timeout(timeout, &mut task).await.is_err() {
+            if tokio::time::timeout_at(deadline, &mut task).await.is_err() {
                 task.abort();
             }
         } else {
@@ -683,7 +685,7 @@ async fn run_session<S>(
         terminate_deadline.unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(2));
     let _ = tokio::time::timeout_at(close_dl, ws.close(None)).await;
     if !terminated_emitted {
-        let _ = event_tx.try_send(VoiceEvent::Terminated);
+        let _ = send_event_bounded(&event_tx, VoiceEvent::Terminated, Some(close_dl)).await;
     }
 }
 

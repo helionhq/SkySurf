@@ -27,32 +27,33 @@ fn is_loopback_host(url: &Url) -> bool {
 
 /// Validates that a provider base URL uses HTTPS for any non-loopback host, and has no fragment.
 /// Plaintext HTTP is permitted ONLY for loopback addresses (e.g. local Ollama or test servers).
+/// Never interpolates the raw URL string into diagnostics so query credentials cannot leak into logs.
 pub(crate) fn validate_provider_url(base: &str) -> Result<Url, AiError> {
     let url = Url::parse(base.trim())
-        .map_err(|e| AiError::InvalidRequest(format!("invalid provider URL `{base}`: {e}")))?;
+        .map_err(|e| AiError::InvalidRequest(format!("invalid provider base_url: {e}")))?;
     if url.fragment().is_some() {
-        return Err(AiError::InvalidRequest(format!(
-            "provider URL `{base}` must not contain a fragment"
-        )));
+        return Err(AiError::InvalidRequest(
+            "provider base_url must not contain a fragment".to_string(),
+        ));
     }
     match url.scheme() {
         "https" => {}
         "http" if is_loopback_host(&url) => {}
         "http" => {
-            return Err(AiError::InvalidRequest(format!(
-                "provider URL `{base}` must use https:// for non-loopback hosts"
-            )));
+            return Err(AiError::InvalidRequest(
+                "provider base_url must use https:// for non-loopback hosts".to_string(),
+            ));
         }
         other => {
             return Err(AiError::InvalidRequest(format!(
-                "unsupported provider URL scheme `{other}`"
+                "unsupported provider base_url scheme `{other}`"
             )));
         }
     }
     if url.host_str().is_none() {
-        return Err(AiError::InvalidRequest(format!(
-            "provider URL `{base}` is missing a host"
-        )));
+        return Err(AiError::InvalidRequest(
+            "provider base_url is missing a host".to_string(),
+        ));
     }
     Ok(url)
 }
@@ -244,7 +245,7 @@ pub(crate) fn join_url(base: &str, path: &str) -> Result<String, AiError> {
     let mut url = validate_provider_url(base)?;
     {
         let mut segments = url.path_segments_mut().map_err(|_| {
-            AiError::InvalidRequest(format!("provider URL `{base}` cannot be a base"))
+            AiError::InvalidRequest("provider base_url cannot be a base".to_string())
         })?;
         segments.pop_if_empty();
         for seg in path.split('/').filter(|s| !s.is_empty()) {
@@ -300,8 +301,45 @@ mod tests {
         );
         assert!(join_url("http://127.0.0.1:11434/v1", "chat/completions").is_ok());
         assert!(join_url("http://remote.example/v1", "chat/completions").is_err());
-        assert!(join_url("https://a.example/v1#frag", "x").is_err());
+        let frag_err = join_url("https://a.example/v1?key=topsecret#frag", "x").unwrap_err();
+        assert!(
+            !frag_err.to_string().contains("topsecret"),
+            "validation error must not leak query credentials: {frag_err}"
+        );
         assert_eq!(truncate("héllo", 2), "h…");
         assert_eq!(truncate("abc", 10), "abc");
+    }
+
+    #[tokio::test]
+    async fn refused_redirect_is_non_retryable() {
+        use crate::test_support::{MockHttp, MockResponse};
+        let srv = MockHttp::start(|_, _| MockResponse {
+            status: 307,
+            body: String::new(),
+            headers: vec![("Location".into(), "https://other-origin.example/v1".into())],
+        })
+        .await;
+        let client = build_client(5).unwrap();
+        let url = format!("{}/v1/chat/completions", srv.base_url());
+        let err = with_retry("test", || async {
+            let resp = client
+                .post(&url)
+                .body("{}")
+                .send()
+                .await
+                .map_err(AiError::from_reqwest)?;
+            read_response("test", resp).await
+        })
+        .await
+        .unwrap_err();
+        assert!(
+            !err.is_retryable(),
+            "refused redirect must not be retryable: {err}"
+        );
+        assert_eq!(
+            srv.requests().len(),
+            1,
+            "refused redirect must not be retried"
+        );
     }
 }

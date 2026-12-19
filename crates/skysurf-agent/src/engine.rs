@@ -14,7 +14,7 @@ use skysurf_core::{
     Config, ConfirmPrompt, DesktopSnapshot, HudHitAction, HudPhase, HudState, PlatformBackend,
     ScreenFrame, ToolCallBadge, UiElement, WindowInfo,
 };
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{oneshot, Notify};
@@ -35,15 +35,53 @@ pub struct TaskResult {
 
 struct PendingConfirm {
     prompt_id: u64,
+    owner_run_id: u64,
     tx: oneshot::Sender<bool>,
 }
 
 struct ActiveRun {
+    run_id: u64,
+    owner_device_id: Option<String>,
     cancel: CancellationToken,
     action_cancel: Arc<AtomicBool>,
     paused: Arc<AtomicBool>,
     resume_notify: Arc<Notify>,
     barge_in_queue: Arc<Mutex<Vec<String>>>,
+}
+
+struct AdmittedDeviceRun {
+    run_id: u64,
+    device_id: String,
+    cancel: CancellationToken,
+    action_cancel: Arc<AtomicBool>,
+    resume_notify: Arc<Notify>,
+}
+
+/// Synchronized run lifecycle + native action admission state.
+/// Keeping active-run ownership, in-flight action count, and stop-completion HUD restore under
+/// one lock guarantees Stop can never report `stopped: true` before a newly admitted backend call.
+#[derive(Default)]
+struct RunState {
+    active: Option<ActiveRun>,
+    admitted_device_runs: Vec<AdmittedDeviceRun>,
+    in_flight_actions: usize,
+    pending_stop_restore: Option<(u64, bool)>,
+}
+
+/// Immutable config + provider-client revision swapped atomically so a command never mixes
+/// capture/safety settings from one revision with AI clients from another.
+struct EngineRevision {
+    config: Config,
+    llm: Option<Arc<ExperientialClient>>,
+    subq: Option<Arc<SubqClient>>,
+}
+
+impl EngineRevision {
+    fn from_config(config: Config) -> Self {
+        let llm = build_llm_client(&config);
+        let subq = build_subq_client(&config);
+        Self { config, llm, subq }
+    }
 }
 
 enum ConfirmResult {
@@ -52,24 +90,45 @@ enum ConfirmResult {
     NonInteractive(String),
 }
 
+/// Waits while `paused` is true, registering for `resume_notify` BEFORE rechecking `paused`
+/// so a concurrent `notify_waiters()` from Resume can never be lost. Returns `true` if cancelled.
+async fn wait_while_paused(
+    paused: &AtomicBool,
+    resume_notify: &Notify,
+    cancel: &CancellationToken,
+) -> bool {
+    while paused.load(Ordering::SeqCst) {
+        let notified = resume_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if !paused.load(Ordering::SeqCst) {
+            return false;
+        }
+        tokio::select! {
+            _ = cancel.cancelled() => return true,
+            _ = notified => {}
+        }
+    }
+    false
+}
+
 /// Core orchestrator wiring Tier-0 Local Fast Path, Tier-1 SubQ Snap 1.3,
 /// Tier-2 DeepSeek V4.1 Flash (Vercel AI Gateway / OpenAI-compatible), AssemblyAI v3 voice events,
 /// safety confirmations, visual HUD updates, and desktop platform execution.
+///
+/// Lock order (never invert): `run_state` -> `pending_confirm` -> `hud`.
 pub struct AgentEngine {
     backend: Arc<dyn PlatformBackend>,
-    config: RwLock<Config>,
-    llm: RwLock<Option<Arc<ExperientialClient>>>,
-    subq: RwLock<Option<Arc<SubqClient>>>,
+    revision: RwLock<Arc<EngineRevision>>,
     hud: Mutex<HudState>,
-    active_run: Mutex<Option<ActiveRun>>,
+    run_state: Mutex<RunState>,
     /// Serializes desktop execution so a replacement run never drives alongside a cancelling run.
     run_serial: tokio::sync::Mutex<()>,
     pending_confirm: Mutex<Option<PendingConfirm>>,
+    next_run_id: AtomicU64,
     next_prompt_id: AtomicU64,
     /// False in headless one-shot CLI mode (`--run`) where no interactive confirmation UI exists.
     interactive: AtomicBool,
-    /// Number of OS backend actions currently in flight (for truthful remote stop status).
-    in_flight_actions: AtomicUsize,
     last_dispatched_voice_turn: Mutex<Option<u64>>,
     started_instant: Instant,
 }
@@ -83,20 +142,17 @@ impl AgentEngine {
             max_steps: config.general.max_steps,
             ..HudState::default()
         };
-        let llm = build_llm_client(&config);
-        let subq = build_subq_client(&config);
+        let rev = Arc::new(EngineRevision::from_config(config));
         Self {
             backend,
-            config: RwLock::new(config),
-            llm: RwLock::new(llm),
-            subq: RwLock::new(subq),
+            revision: RwLock::new(rev),
             hud: Mutex::new(initial_hud),
-            active_run: Mutex::new(None),
+            run_state: Mutex::new(RunState::default()),
             run_serial: tokio::sync::Mutex::new(()),
             pending_confirm: Mutex::new(None),
+            next_run_id: AtomicU64::new(0),
             next_prompt_id: AtomicU64::new(0),
             interactive: AtomicBool::new(true),
-            in_flight_actions: AtomicUsize::new(0),
             last_dispatched_voice_turn: Mutex::new(None),
             started_instant: Instant::now(),
         }
@@ -109,30 +165,39 @@ impl AgentEngine {
 
     /// True if a native OS action is still unwinding on the backend.
     pub fn has_in_flight_action(&self) -> bool {
-        self.in_flight_actions.load(Ordering::Acquire) > 0
+        self.run_state.lock().in_flight_actions > 0
     }
 
     pub fn config_snapshot(&self) -> Config {
-        self.config.read().clone()
+        self.revision.read().config.clone()
     }
 
     pub fn update_config(&self, config: Config) {
-        let llm = build_llm_client(&config);
-        let subq = build_subq_client(&config);
-        *self.llm.write() = llm;
-        *self.subq.write() = subq;
+        let mode = config.general.mode;
+        let position = config.hud.bar_position;
+        let max_steps = config.general.max_steps;
+        let next_rev = Arc::new(EngineRevision::from_config(config));
+        *self.revision.write() = next_rev;
         {
             let mut h = self.hud.lock();
-            h.mode = config.general.mode;
-            h.position = config.hud.bar_position;
-            h.max_steps = config.general.max_steps;
+            h.mode = mode;
+            h.position = position;
+            h.max_steps = max_steps;
         }
-        *self.config.write() = config;
         self.push_hud();
     }
 
     pub fn set_mode(&self, mode: AgentMode) {
-        self.config.write().general.mode = mode;
+        {
+            let mut w = self.revision.write();
+            let mut next_cfg = w.config.clone();
+            next_cfg.general.mode = mode;
+            *w = Arc::new(EngineRevision {
+                config: next_cfg,
+                llm: w.llm.clone(),
+                subq: w.subq.clone(),
+            });
+        }
         {
             let mut h = self.hud.lock();
             h.mode = mode;
@@ -141,13 +206,22 @@ impl AgentEngine {
     }
 
     pub fn cycle_mode(&self) -> AgentMode {
-        let next = self.config.read().general.mode.next();
+        let next = self.revision.read().config.general.mode.next();
         self.set_mode(next);
         next
     }
 
     pub fn set_bar_position(&self, pos: BarPosition) {
-        self.config.write().hud.bar_position = pos;
+        {
+            let mut w = self.revision.write();
+            let mut next_cfg = w.config.clone();
+            next_cfg.hud.bar_position = pos;
+            *w = Arc::new(EngineRevision {
+                config: next_cfg,
+                llm: w.llm.clone(),
+                subq: w.subq.clone(),
+            });
+        }
         {
             let mut h = self.hud.lock();
             h.position = pos;
@@ -160,7 +234,7 @@ impl AgentEngine {
     }
 
     pub fn is_busy(&self) -> bool {
-        self.active_run.lock().is_some()
+        self.run_state.lock().active.is_some()
     }
 
     pub fn is_hud_visible(&self) -> bool {
@@ -195,38 +269,129 @@ impl AgentEngine {
         self.pending_confirm.lock().is_some()
     }
 
+    /// Cancels all active and queued desktop runs admitted for `device_id` when that paired
+    /// device is revoked, preventing previously admitted remote commands from starting or
+    /// continuing after revocation. Returns `true` if a native action is still unwinding.
+    pub fn cancel_runs_for_device(&self, device_id: &str) -> bool {
+        let (cancelled_active, still_in_flight, hud_snap) = {
+            let mut rs = self.run_state.lock();
+            for entry in &rs.admitted_device_runs {
+                if entry.device_id == device_id {
+                    entry.action_cancel.store(true, Ordering::Release);
+                    entry.cancel.cancel();
+                    entry.resume_notify.notify_waiters();
+                }
+            }
+            let active_matches = rs
+                .active
+                .as_ref()
+                .is_some_and(|r| r.owner_device_id.as_deref() == Some(device_id));
+            if !active_matches {
+                return rs.in_flight_actions > 0;
+            }
+            let stopped_run = rs.active.take();
+            let stopped_run_id = stopped_run.as_ref().map(|r| r.run_id).unwrap_or(0);
+            if let Some(run) = stopped_run {
+                run.action_cancel.store(true, Ordering::Release);
+                run.cancel.cancel();
+                run.resume_notify.notify_waiters();
+            }
+            {
+                let mut pc = self.pending_confirm.lock();
+                if pc
+                    .as_ref()
+                    .is_some_and(|p| p.owner_run_id == stopped_run_id)
+                {
+                    if let Some(pending) = pc.take() {
+                        let _ = pending.tx.send(false);
+                    }
+                }
+            }
+            let in_flight = rs.in_flight_actions > 0;
+            if in_flight {
+                rs.pending_stop_restore = Some((stopped_run_id, false));
+            }
+            let snap = {
+                let mut h = self.hud.lock();
+                h.active_tool = None;
+                h.confirm = None;
+                if h.phase != HudPhase::Hidden {
+                    h.phase = HudPhase::Done;
+                    h.headline = if in_flight {
+                        "Stopping revoked device action...".to_string()
+                    } else {
+                        "Stopped (device revoked)".to_string()
+                    };
+                    h.subtitle = None;
+                }
+                h.tick_ms = self.started_instant.elapsed().as_millis() as u64;
+                h.clone()
+            };
+            (true, in_flight, Some(snap))
+        };
+        if cancelled_active {
+            self.backend.hide_agent_cursor();
+            if let Some(snap) = hud_snap {
+                self.backend.update_hud(snap);
+            }
+        }
+        still_in_flight
+    }
+
     /// Interrupts ONLY the currently running task and returns the bar cleanly to ready/idle
     /// (with the `×` close button next to the mic). Does NOT hide/close the bar.
+    /// Synchronized with native action admission so it can never report `stopped: true` while
+    /// a newly admitted backend call is about to launch.
     /// Returns `true` if a backend OS action is still unwinding asynchronously after cancellation.
     pub fn interrupt_task(&self, keep_listening: bool) -> bool {
         info!(keep_listening, "Interrupting active task");
-        if let Some(pending) = self.pending_confirm.lock().take() {
-            let _ = pending.tx.send(false);
-        }
-        if let Some(run) = self.active_run.lock().take() {
-            run.action_cancel.store(true, Ordering::Release);
-            run.cancel.cancel();
-            run.resume_notify.notify_waiters();
-        }
-        let still_in_flight = self.has_in_flight_action();
-        self.backend.hide_agent_cursor();
-        self.set_hud(|h| {
-            h.active_tool = None;
-            h.confirm = None;
-            if still_in_flight {
-                h.phase = HudPhase::Done;
-                h.headline = "Stopping active action...".to_string();
-                h.subtitle = None;
-            } else if keep_listening && !h.mic_muted {
-                h.phase = HudPhase::Listening;
-                h.headline = "Listening...".to_string();
-                h.subtitle = None;
-            } else {
-                h.phase = HudPhase::Done;
-                h.headline = "Stopped".to_string();
-                h.subtitle = None;
+        let (still_in_flight, hud_snap) = {
+            let mut rs = self.run_state.lock();
+            let stopped_run = rs.active.take();
+            let stopped_run_id = stopped_run.as_ref().map(|r| r.run_id).unwrap_or(0);
+            if let Some(run) = stopped_run {
+                run.action_cancel.store(true, Ordering::Release);
+                run.cancel.cancel();
+                run.resume_notify.notify_waiters();
             }
-        });
+            // Cancel pending confirmation only while holding `run_state` so a replacement run
+            // cannot interleave and have its prompt erased.
+            {
+                let mut pc = self.pending_confirm.lock();
+                if let Some(pending) = pc.take() {
+                    let _ = pending.tx.send(false);
+                }
+            }
+            let in_flight = rs.in_flight_actions > 0;
+            if in_flight {
+                rs.pending_stop_restore = Some((stopped_run_id, keep_listening));
+            } else {
+                rs.pending_stop_restore = None;
+            }
+            let snap = {
+                let mut h = self.hud.lock();
+                h.active_tool = None;
+                h.confirm = None;
+                if in_flight {
+                    h.phase = HudPhase::Done;
+                    h.headline = "Stopping active action...".to_string();
+                    h.subtitle = None;
+                } else if keep_listening && !h.mic_muted {
+                    h.phase = HudPhase::Listening;
+                    h.headline = "Listening...".to_string();
+                    h.subtitle = None;
+                } else {
+                    h.phase = HudPhase::Done;
+                    h.headline = "Stopped".to_string();
+                    h.subtitle = None;
+                }
+                h.tick_ms = self.started_instant.elapsed().as_millis() as u64;
+                h.clone()
+            };
+            (in_flight, snap)
+        };
+        self.backend.hide_agent_cursor();
+        self.backend.update_hud(hud_snap);
         still_in_flight
     }
 
@@ -288,7 +453,7 @@ impl AgentEngine {
                 if self.is_mic_muted() {
                     return None;
                 }
-                let barge_in = self.config.read().voice.barge_in;
+                let barge_in = self.revision.read().config.voice.barge_in;
                 let busy = self.is_busy();
                 let text_open = self.is_text_input_open();
                 if barge_in && busy {
@@ -381,16 +546,17 @@ impl AgentEngine {
                 }
 
                 // If already executing a task and barge-in is active, queue as live redirect!
+                let barge_in = self.revision.read().config.voice.barge_in;
                 let should_stop = {
-                    let active = self.active_run.lock();
-                    if let Some(run) = active.as_ref() {
+                    let rs = self.run_state.lock();
+                    if let Some(run) = rs.active.as_ref() {
                         let lower = clean.to_ascii_lowercase();
                         if matches!(
                             lower.as_str(),
                             "stop" | "cancel" | "abort" | "stop." | "cancel."
                         ) {
                             true
-                        } else if self.config.read().voice.barge_in {
+                        } else if barge_in {
                             info!(redirect = clean, "Queued live voice barge-in redirect");
                             run.barge_in_queue.lock().push(clean.to_string());
                             return None;
@@ -556,10 +722,10 @@ impl AgentEngine {
                 self.emergency_stop();
             }
             HudHitAction::PauseOrResume => {
-                // Release `active_run` lock BEFORE calling `set_hud` to prevent lock-order deadlock.
+                // Release `run_state` lock BEFORE calling `set_hud` to prevent lock-order deadlock.
                 let toggled = {
-                    let active = self.active_run.lock();
-                    active.as_ref().map(|run| {
+                    let rs = self.run_state.lock();
+                    rs.active.as_ref().map(|run| {
                         let was_paused = run.paused.fetch_xor(true, Ordering::SeqCst);
                         if was_paused {
                             run.resume_notify.notify_waiters();
@@ -603,7 +769,7 @@ impl AgentEngine {
 
     /// Executes a user command through the full 3-Tier Hybrid Brain using the current global mode.
     pub async fn execute_command(&self, utterance: String) -> Result<TaskResult> {
-        self.execute_command_with_mode(utterance, None).await
+        self.execute_command_for_owner(utterance, None, None).await
     }
 
     /// Executes a user command with an optional per-run `mode_override` (used by remote/companion
@@ -612,6 +778,18 @@ impl AgentEngine {
         &self,
         utterance: String,
         mode_override: Option<AgentMode>,
+    ) -> Result<TaskResult> {
+        self.execute_command_for_owner(utterance, mode_override, None)
+            .await
+    }
+
+    /// Executes a user command tagged with an optional `owner_device_id` so revoking a paired
+    /// device immediately cancels any queued or active command submitted by that device.
+    pub async fn execute_command_for_owner(
+        &self,
+        utterance: String,
+        mode_override: Option<AgentMode>,
+        owner_device_id: Option<String>,
     ) -> Result<TaskResult> {
         let utterance = utterance.trim().to_string();
         if utterance.is_empty() {
@@ -626,33 +804,65 @@ impl AgentEngine {
             });
         }
 
+        let run_id = self.next_run_id.fetch_add(1, Ordering::Relaxed) + 1;
         let cancel = CancellationToken::new();
         let action_cancel = Arc::new(AtomicBool::new(false));
         let paused = Arc::new(AtomicBool::new(false));
         let resume_notify = Arc::new(Notify::new());
-        let resume_notify_check = resume_notify.clone();
         let barge_in_queue = Arc::new(Mutex::new(Vec::<String>::new()));
 
-        // Atomically replace any prior run and cancel it under ONE lock so two concurrent
-        // callers can never both run without cancelling each other.
-        let replaced_prev = {
-            let mut slot = self.active_run.lock();
-            slot.replace(ActiveRun {
+        // Atomically replace any prior run, cancel it, and deny ONLY the displaced run's own
+        // pending confirmation (never an unrelated replacement run's prompt) under fixed lock order.
+        {
+            let mut rs = self.run_state.lock();
+            rs.pending_stop_restore = None;
+            if let Some(ref dev_id) = owner_device_id {
+                rs.admitted_device_runs.push(AdmittedDeviceRun {
+                    run_id,
+                    device_id: dev_id.clone(),
+                    cancel: cancel.clone(),
+                    action_cancel: action_cancel.clone(),
+                    resume_notify: resume_notify.clone(),
+                });
+            }
+            let replaced_prev = rs.active.replace(ActiveRun {
+                run_id,
+                owner_device_id: owner_device_id.clone(),
                 cancel: cancel.clone(),
                 action_cancel: action_cancel.clone(),
                 paused: paused.clone(),
                 resume_notify: resume_notify.clone(),
                 barge_in_queue: barge_in_queue.clone(),
-            })
+            });
+            if let Some(prev) = replaced_prev {
+                prev.action_cancel.store(true, Ordering::Release);
+                prev.cancel.cancel();
+                prev.resume_notify.notify_waiters();
+                let mut pc = self.pending_confirm.lock();
+                if pc.as_ref().is_some_and(|p| p.owner_run_id == prev.run_id) {
+                    if let Some(pending) = pc.take() {
+                        let _ = pending.tx.send(false);
+                    }
+                }
+            }
+        }
+
+        struct DeviceRunCleanup<'a> {
+            run_state: &'a Mutex<RunState>,
+            run_id: u64,
+        }
+        impl Drop for DeviceRunCleanup<'_> {
+            fn drop(&mut self) {
+                self.run_state
+                    .lock()
+                    .admitted_device_runs
+                    .retain(|e| e.run_id != self.run_id);
+            }
+        }
+        let _dev_cleanup = DeviceRunCleanup {
+            run_state: &self.run_state,
+            run_id,
         };
-        if let Some(prev) = replaced_prev {
-            prev.action_cancel.store(true, Ordering::Release);
-            prev.cancel.cancel();
-            prev.resume_notify.notify_waiters();
-        }
-        if let Some(pending) = self.pending_confirm.lock().take() {
-            let _ = pending.tx.send(false);
-        }
 
         // Wait for any cancelling prior run to exit desktop execution before this run starts.
         let _serial_guard = tokio::select! {
@@ -660,7 +870,7 @@ impl AgentEngine {
                 return Ok(TaskResult {
                     completed: false,
                     cancelled: true,
-                    summary: "Superseded by newer command".to_string(),
+                    summary: "Superseded or cancelled".to_string(),
                     steps_taken: 0,
                     tier_used: "cancelled".to_string(),
                     elapsed_ms: 0,
@@ -669,13 +879,25 @@ impl AgentEngine {
             guard = self.run_serial.lock() => guard
         };
 
-        // Wire this run's action-level cancellation flag and reset cached monitor context.
+        if cancel.is_cancelled() {
+            return Ok(TaskResult {
+                completed: false,
+                cancelled: true,
+                summary: "Cancelled".to_string(),
+                steps_taken: 0,
+                tier_used: "cancelled".to_string(),
+                elapsed_ms: 0,
+            });
+        }
+
+        // Wire this run's action-level cancellation flag and reset cached monitor/pointer context.
         self.backend.reset_coord_context();
         self.backend.set_action_cancel(Some(action_cancel.clone()));
 
         let task_started = Instant::now();
         let result = self
             .run_command_inner(
+                run_id,
                 &utterance,
                 mode_override,
                 task_started,
@@ -688,12 +910,12 @@ impl AgentEngine {
 
         self.backend.set_action_cancel(None);
 
-        // Only clear `active_run` if it is still THIS run (a newer run may have replaced it).
+        // Only clear `active` if it is still THIS run (a newer run or Stop may have taken it).
         let was_replaced = {
-            let mut active = self.active_run.lock();
-            match active.as_ref() {
-                Some(r) if Arc::ptr_eq(&r.resume_notify, &resume_notify_check) => {
-                    *active = None;
+            let mut rs = self.run_state.lock();
+            match rs.active.as_ref() {
+                Some(r) if r.run_id == run_id => {
+                    rs.active = None;
                     false
                 }
                 _ => true,
@@ -733,6 +955,7 @@ impl AgentEngine {
     #[allow(clippy::too_many_arguments)]
     async fn run_command_inner(
         &self,
+        run_id: u64,
         utterance: &str,
         mode_override: Option<AgentMode>,
         task_started: Instant,
@@ -741,10 +964,12 @@ impl AgentEngine {
         resume_notify: Arc<Notify>,
         barge_in_queue: Arc<Mutex<Vec<String>>>,
     ) -> Result<TaskResult> {
-        // Capture a consistent revision of config + AI clients at the start of the command.
-        let cfg = self.config.read().clone();
-        let llm_snapshot = self.llm.read().clone();
-        let subq_snapshot = self.subq.read().clone();
+        // Capture ONE atomic revision of config + AI clients so settings and provider clients
+        // always agree throughout this run.
+        let rev = self.revision.read().clone();
+        let cfg = &rev.config;
+        let llm_snapshot = rev.llm.as_deref();
+        let subq_snapshot = rev.subq.as_deref();
         let active_mode = mode_override.unwrap_or(cfg.general.mode);
 
         self.set_hud(|h| {
@@ -788,8 +1013,8 @@ impl AgentEngine {
                 active_mode,
                 active_win_title,
                 &open_window_titles,
-                &cfg,
-                subq_snapshot.as_deref(),
+                cfg,
+                subq_snapshot,
             ) => p
         };
 
@@ -847,13 +1072,14 @@ impl AgentEngine {
                         None,
                         &[],
                         active_win.as_ref(),
-                        &cfg,
-                        subq_snapshot.as_deref(),
+                        cfg,
+                        subq_snapshot,
                     ) => v
                 };
                 if verdict.require_confirmation {
                     match self
                         .request_user_confirmation(
+                            run_id,
                             &action,
                             &verdict.reason,
                             verdict.risk_level,
@@ -878,8 +1104,10 @@ impl AgentEngine {
                     }
                 }
 
-                // Recheck cancellation right before dispatching to the OS backend.
-                if cancel.is_cancelled() {
+                let outcome = self
+                    .execute_single_action(run_id, &cancel, &action, active_mode, cfg)
+                    .await;
+                if cancel.is_cancelled() && !outcome.ok {
                     return Ok(TaskResult {
                         completed: false,
                         cancelled: true,
@@ -889,8 +1117,6 @@ impl AgentEngine {
                         elapsed_ms: task_started.elapsed().as_millis() as u64,
                     });
                 }
-
-                let outcome = self.execute_single_action(&action, active_mode, &cfg).await;
                 let elapsed_ms = task_started.elapsed().as_millis() as u64;
                 if outcome.ok {
                     Ok(TaskResult {
@@ -923,8 +1149,8 @@ impl AgentEngine {
                         .run_quick_answer(
                             utterance,
                             needs_screenshot,
-                            &cfg,
-                            &llm,
+                            cfg,
+                            llm,
                             &route_label,
                             task_started,
                             &cancel,
@@ -933,14 +1159,15 @@ impl AgentEngine {
                 }
 
                 self.run_vision_agent_loop(
+                    run_id,
                     utterance,
                     effective_mode,
                     needs_screenshot,
                     needs_ui_tree,
                     &route_label,
-                    &cfg,
-                    &llm,
-                    subq_snapshot.as_deref(),
+                    cfg,
+                    llm,
+                    subq_snapshot,
                     task_started,
                     cancel,
                     paused,
@@ -1022,6 +1249,7 @@ impl AgentEngine {
     #[allow(clippy::too_many_arguments)]
     async fn run_vision_agent_loop(
         &self,
+        run_id: u64,
         utterance: &str,
         effective_mode: AgentMode,
         initial_needs_screenshot: bool,
@@ -1062,6 +1290,7 @@ impl AgentEngine {
         let max_steps = cfg.general.max_steps.max(1);
         let mut steps_taken = 0u32;
         let mut model_used = cfg.llm.model.clone();
+        let mut current_goal = utterance.to_string();
 
         for step in 1..=max_steps {
             if cancel.is_cancelled() {
@@ -1076,26 +1305,22 @@ impl AgentEngine {
             }
 
             // Respect pause state (either from HUD Pause button or physical user mouse override)
-            while paused.load(Ordering::SeqCst) {
-                tokio::select! {
-                    _ = cancel.cancelled() => {
-                        return Ok(TaskResult {
-                            completed: false,
-                            cancelled: true,
-                            summary: "Stopped".to_string(),
-                            steps_taken,
-                            tier_used: model_used,
-                            elapsed_ms: task_started.elapsed().as_millis() as u64,
-                        });
-                    }
-                    _ = resume_notify.notified() => {}
-                }
+            if wait_while_paused(&paused, &resume_notify, &cancel).await {
+                return Ok(TaskResult {
+                    completed: false,
+                    cancelled: true,
+                    summary: "Stopped".to_string(),
+                    steps_taken,
+                    tier_used: model_used,
+                    elapsed_ms: task_started.elapsed().as_millis() as u64,
+                });
             }
 
-            // Drain any live voice barge-in redirects before planning
+            // Drain any live voice barge-in redirects before planning and update active goal
             {
                 let mut q = barge_in_queue.lock();
                 for redirect in q.drain(..) {
+                    current_goal = format!("{current_goal} (updated: {redirect})");
                     session.inject_user_barge_in(&redirect);
                 }
             }
@@ -1145,6 +1370,7 @@ impl AgentEngine {
                     );
                 }
                 for r in redirects_after_llm {
+                    current_goal = format!("{current_goal} (updated: {r})");
                     session.inject_user_barge_in(&r);
                 }
                 continue;
@@ -1174,6 +1400,9 @@ impl AgentEngine {
             let mut need_refresh_screen = false;
             let mut last_action_summary = String::new();
             let mut redirected_mid_batch = false;
+            // Defer any `read_screen` user observation message until EVERY tool_call in this
+            // assistant turn has received its tool result (OpenAI tool-call protocol invariant).
+            let mut pending_read_screen_obs: Option<(DesktopSnapshot, Option<String>)> = None;
 
             // Execute all parallel tool calls from this turn sequentially with live HUD telemetry
             for (tc_idx, tc) in response.tool_calls.iter().enumerate() {
@@ -1199,6 +1428,7 @@ impl AgentEngine {
                         );
                     }
                     for r in pending_redirects {
+                        current_goal = format!("{current_goal} (updated: {r})");
                         session.inject_user_barge_in(&r);
                     }
                     redirected_mid_batch = true;
@@ -1206,20 +1436,15 @@ impl AgentEngine {
                 }
 
                 // Honor manual Pause between tool calls regardless of mouse override.
-                while paused.load(Ordering::SeqCst) {
-                    tokio::select! {
-                        _ = cancel.cancelled() => {
-                            return Ok(TaskResult {
-                                completed: false,
-                                cancelled: true,
-                                summary: "Stopped while paused".to_string(),
-                                steps_taken,
-                                tier_used: model_used,
-                                elapsed_ms: task_started.elapsed().as_millis() as u64,
-                            });
-                        }
-                        _ = resume_notify.notified() => {}
-                    }
+                if wait_while_paused(&paused, &resume_notify, &cancel).await {
+                    return Ok(TaskResult {
+                        completed: false,
+                        cancelled: true,
+                        summary: "Stopped while paused".to_string(),
+                        steps_taken,
+                        tier_used: model_used,
+                        elapsed_ms: task_started.elapsed().as_millis() as u64,
+                    });
                 }
 
                 // Check if the user physically moved the mouse while Skysurf was driving
@@ -1233,20 +1458,15 @@ impl AgentEngine {
                         h.headline = "Paused · you took control".to_string();
                         h.subtitle = Some("Click Resume to continue or Stop to cancel".to_string());
                     });
-                    while paused.load(Ordering::SeqCst) {
-                        tokio::select! {
-                            _ = cancel.cancelled() => {
-                                return Ok(TaskResult {
-                                    completed: false,
-                                    cancelled: true,
-                                    summary: "Stopped after manual takeover".to_string(),
-                                    steps_taken,
-                                    tier_used: model_used,
-                                    elapsed_ms: task_started.elapsed().as_millis() as u64,
-                                });
-                            }
-                            _ = resume_notify.notified() => {}
-                        }
+                    if wait_while_paused(&paused, &resume_notify, &cancel).await {
+                        return Ok(TaskResult {
+                            completed: false,
+                            cancelled: true,
+                            summary: "Stopped after manual takeover".to_string(),
+                            steps_taken,
+                            tier_used: model_used,
+                            elapsed_ms: task_started.elapsed().as_millis() as u64,
+                        });
                     }
                     // Screen may have changed while user had control: mark remaining calls skipped and replan.
                     for rem in &response.tool_calls[tc_idx..] {
@@ -1352,6 +1572,8 @@ impl AgentEngine {
                 });
 
                 // Handle `read_screen` directly so tool success/failure matches actual capture result.
+                // Defer injecting the user screenshot observation until AFTER every tool result in
+                // this assistant turn has been pushed.
                 if let AgentAction::ReadScreen { region } = &action {
                     let cap_started = Instant::now();
                     let snap = self
@@ -1380,12 +1602,12 @@ impl AgentEngine {
                             })
                             .to_string(),
                         );
-                        let note = if region.is_some() {
-                            Some("Zoomed crop of requested screen region (coordinates for subsequent clicks map into this crop until the next full capture):")
-                        } else {
-                            None
-                        };
-                        session.push_screen_observation(&snap, note);
+                        let note = region.map(|[rx, ry, rw, rh]| {
+                            format!(
+                                "Zoomed crop of screen region x={rx:.0}, y={ry:.0}, w={rw:.0}, h={rh:.0} (all action and annotation coordinates remain on the 0..1000 full-monitor grid):"
+                            )
+                        });
+                        pending_read_screen_obs = Some((snap, note));
                     } else {
                         self.set_hud(|h| {
                             if let Some(badge) = &mut h.active_tool {
@@ -1423,7 +1645,7 @@ impl AgentEngine {
                             });
                         }
                         v = evaluate_action_safety(
-                            utterance,
+                            &current_goal,
                             &action,
                             shot_b64.as_deref(),
                             &last_ui_elements,
@@ -1435,6 +1657,7 @@ impl AgentEngine {
                     if verdict.require_confirmation {
                         match self
                             .request_user_confirmation(
+                                run_id,
                                 &action,
                                 &verdict.reason,
                                 verdict.risk_level,
@@ -1465,8 +1688,10 @@ impl AgentEngine {
                     }
                 }
 
-                // Recheck cancellation immediately before dispatching to the OS backend.
-                if cancel.is_cancelled() {
+                let outcome = self
+                    .execute_single_action(run_id, &cancel, &action, effective_mode, cfg)
+                    .await;
+                if cancel.is_cancelled() && !outcome.ok {
                     return Ok(TaskResult {
                         completed: false,
                         cancelled: true,
@@ -1476,11 +1701,24 @@ impl AgentEngine {
                         elapsed_ms: task_started.elapsed().as_millis() as u64,
                     });
                 }
-
-                let outcome = self
-                    .execute_single_action(&action, effective_mode, cfg)
-                    .await;
                 steps_taken += 1;
+
+                // If the action can change desktop layout or focus, invalidate cached UIA
+                // targets immediately so a later click in the same batch cannot rely on stale
+                // UIA evidence from the previous window.
+                if action.mutates_desktop()
+                    || matches!(
+                        action,
+                        AgentAction::FocusWindow { .. }
+                            | AgentAction::OpenApp { .. }
+                            | AgentAction::OpenUrl { .. }
+                            | AgentAction::WindowControl { .. }
+                            | AgentAction::PressKeys { .. }
+                    )
+                {
+                    last_ui_elements.clear();
+                    last_active_window = self.backend.active_window();
+                }
 
                 // If the user physically grabbed the mouse mid-glide/click, pause cleanly instead of failing
                 if !outcome.ok
@@ -1494,20 +1732,15 @@ impl AgentEngine {
                         h.headline = "Paused · you took control".to_string();
                         h.subtitle = Some("Click Resume to continue or Stop to cancel".to_string());
                     });
-                    while paused.load(Ordering::SeqCst) {
-                        tokio::select! {
-                            _ = cancel.cancelled() => {
-                                return Ok(TaskResult {
-                                    completed: false,
-                                    cancelled: true,
-                                    summary: "Stopped after manual takeover".to_string(),
-                                    steps_taken,
-                                    tier_used: model_used,
-                                    elapsed_ms: task_started.elapsed().as_millis() as u64,
-                                });
-                            }
-                            _ = resume_notify.notified() => {}
-                        }
+                    if wait_while_paused(&paused, &resume_notify, &cancel).await {
+                        return Ok(TaskResult {
+                            completed: false,
+                            cancelled: true,
+                            summary: "Stopped after manual takeover".to_string(),
+                            steps_taken,
+                            tier_used: model_used,
+                            elapsed_ms: task_started.elapsed().as_millis() as u64,
+                        });
                     }
                     session.push_tool_result(
                         &tc.id,
@@ -1621,6 +1854,7 @@ impl AgentEngine {
                 }
 
                 // Optional fast SubQ Snap 1.3 visual completion verifier (saves a full LLM round-trip!)
+                // Cancellation-aware and checks the CURRENT revised goal after any voice redirect.
                 if !redirected_mid_batch
                     && !cancel.is_cancelled()
                     && cfg.decision.verify_completion
@@ -1629,10 +1863,30 @@ impl AgentEngine {
                 {
                     if let (Some(client), Some(frame)) = (subq, &snap.frame) {
                         let b64 = frame.to_base64();
-                        if let Ok((done, prob, ms)) = client
-                            .verify_goal_completed(utterance, &last_action_summary, &b64)
-                            .await
-                        {
+                        let verified = tokio::select! {
+                            _ = cancel.cancelled() => {
+                                return Ok(TaskResult {
+                                    completed: false,
+                                    cancelled: true,
+                                    summary: "Stopped".to_string(),
+                                    steps_taken,
+                                    tier_used: model_used,
+                                    elapsed_ms: task_started.elapsed().as_millis() as u64,
+                                });
+                            }
+                            res = client.verify_goal_completed(&current_goal, &last_action_summary, &b64) => res
+                        };
+                        if cancel.is_cancelled() {
+                            return Ok(TaskResult {
+                                completed: false,
+                                cancelled: true,
+                                summary: "Stopped".to_string(),
+                                steps_taken,
+                                tier_used: model_used,
+                                elapsed_ms: task_started.elapsed().as_millis() as u64,
+                            });
+                        }
+                        if let Ok((done, prob, ms)) = verified {
                             debug!(done, prob, ms, "SubQ completion verification");
                             if done && prob >= 0.88 {
                                 return Ok(TaskResult {
@@ -1652,6 +1906,10 @@ impl AgentEngine {
                 last_ui_elements = snap.ui_elements.clone();
                 last_active_window = snap.active_window.clone();
                 session.push_screen_observation(&snap, None);
+            } else if let Some((snap, note)) = pending_read_screen_obs {
+                // All tool results for this assistant turn have been pushed; now attach the
+                // deferred `read_screen` visual observation as a trailing user message.
+                session.push_screen_observation(&snap, note.as_deref());
             }
         }
 
@@ -1699,9 +1957,10 @@ impl AgentEngine {
                 .await
             {
                 Ok(f) => {
-                    // Only commit capture bounds for input mapping if this run is still active.
+                    // Input mapping ALWAYS stays on the 0..1000 full-monitor grid even when
+                    // `read_screen` returns a zoomed crop, matching the tool schema contract.
                     if !cancel.is_cancelled() {
-                        self.backend.commit_capture_bounds(f.capture_bounds);
+                        self.backend.commit_capture_bounds(monitor.bounds);
                     }
                     Some(f)
                 }
@@ -1714,17 +1973,26 @@ impl AgentEngine {
             None
         };
 
-        let bounds = frame
-            .as_ref()
-            .map(|f| f.capture_bounds)
-            .unwrap_or(monitor.bounds);
-        let ui_elements = if capture_ui_tree && !cancel.is_cancelled() {
+        // Always normalize UI elements on the 0..1000 full-monitor grid, scoping to `region`
+        // when a zoomed crop was requested.
+        let mut ui_elements = if capture_ui_tree && !cancel.is_cancelled() {
             self.backend
-                .capture_ui_elements(bounds, expected_hwnd)
+                .capture_ui_elements(monitor.bounds, expected_hwnd)
                 .await
         } else {
             Vec::new()
         };
+        if let Some([rx, ry, rw, rh]) = region {
+            let rx2 = rx + rw;
+            let ry2 = ry + rh;
+            ui_elements.retain(|el| {
+                let ex1 = el.norm_x as f32;
+                let ey1 = el.norm_y as f32;
+                let ex2 = ex1 + el.norm_w as f32;
+                let ey2 = ey1 + el.norm_h as f32;
+                ex2 >= rx && ex1 <= rx2 && ey2 >= ry && ey1 <= ry2
+            });
+        }
 
         DesktopSnapshot {
             active_window,
@@ -1737,6 +2005,7 @@ impl AgentEngine {
 
     async fn request_user_confirmation(
         &self,
+        run_id: u64,
         action: &AgentAction,
         reason: &str,
         risk: skysurf_core::RiskLevel,
@@ -1752,9 +2021,20 @@ impl AgentEngine {
         let prompt_id = self.next_prompt_id.fetch_add(1, Ordering::Relaxed) + 1;
         let summary = action.confirmation_summary();
         let (tx, rx) = oneshot::channel::<bool>();
-        *self.pending_confirm.lock() = Some(PendingConfirm { prompt_id, tx });
 
-        self.set_hud(|h| {
+        // Publish `PendingConfirm` and `HudPhase::Confirming` ONLY if this run still owns
+        // `run_state.active` and has not been cancelled/superseded.
+        let hud_snap = {
+            let rs = self.run_state.lock();
+            if cancel.is_cancelled() || rs.active.as_ref().map(|r| r.run_id) != Some(run_id) {
+                return ConfirmResult::Denied;
+            }
+            *self.pending_confirm.lock() = Some(PendingConfirm {
+                prompt_id,
+                owner_run_id: run_id,
+                tx,
+            });
+            let mut h = self.hud.lock();
             h.phase = HudPhase::Confirming;
             // Remove composer focus so Enter approves deliberately rather than submitting a hidden draft.
             h.text_focused = false;
@@ -1767,7 +2047,10 @@ impl AgentEngine {
                 reason: reason.to_string(),
                 risk,
             });
-        });
+            h.tick_ms = self.started_instant.elapsed().as_millis() as u64;
+            h.clone()
+        };
+        self.backend.update_hud(hud_snap);
 
         let decision = tokio::select! {
             _ = cancel.cancelled() => false,
@@ -1781,14 +2064,23 @@ impl AgentEngine {
                 *slot = None;
             }
         }
-        self.set_hud(|h| {
+        let post_snap = {
+            let rs = self.run_state.lock();
+            let mut h = self.hud.lock();
             if h.confirm.as_ref().is_some_and(|c| c.prompt_id == prompt_id) {
                 h.confirm = None;
-                if decision {
+                if decision && rs.active.as_ref().map(|r| r.run_id) == Some(run_id) {
                     h.phase = HudPhase::Acting;
                 }
+                h.tick_ms = self.started_instant.elapsed().as_millis() as u64;
+                Some(h.clone())
+            } else {
+                None
             }
-        });
+        };
+        if let Some(snap) = post_snap {
+            self.backend.update_hud(snap);
+        }
         if decision {
             ConfirmResult::Allowed
         } else {
@@ -1798,18 +2090,63 @@ impl AgentEngine {
 
     async fn execute_single_action(
         &self,
+        run_id: u64,
+        cancel: &CancellationToken,
         action: &AgentAction,
         mode: AgentMode,
         cfg: &Config,
     ) -> ActionOutcome {
-        struct InFlightGuard<'a>(&'a AtomicUsize);
+        // Synchronize native action admission with `interrupt_task` / `cancel_runs_for_device`
+        // under `run_state`: if Stop won, skip backend dispatch; if admission wins, `in_flight_actions`
+        // is already incremented so Stop reports `in_flight: true` and restores HUD when we unwind.
+        {
+            let mut rs = self.run_state.lock();
+            if cancel.is_cancelled() || rs.active.as_ref().map(|r| r.run_id) != Some(run_id) {
+                return ActionOutcome::failure("Action cancelled before dispatch", 0);
+            }
+            rs.in_flight_actions += 1;
+        }
+        struct InFlightGuard<'a> {
+            engine: &'a AgentEngine,
+        }
         impl Drop for InFlightGuard<'_> {
             fn drop(&mut self) {
-                self.0.fetch_sub(1, Ordering::AcqRel);
+                let hud_snap = {
+                    let mut rs = self.engine.run_state.lock();
+                    rs.in_flight_actions = rs.in_flight_actions.saturating_sub(1);
+                    if rs.in_flight_actions == 0 && rs.active.is_none() {
+                        if let Some((_, keep_listening)) = rs.pending_stop_restore.take() {
+                            let mut h = self.engine.hud.lock();
+                            if h.phase != HudPhase::Hidden {
+                                h.active_tool = None;
+                                h.confirm = None;
+                                if keep_listening && !h.mic_muted {
+                                    h.phase = HudPhase::Listening;
+                                    h.headline = "Listening...".to_string();
+                                } else {
+                                    h.phase = HudPhase::Done;
+                                    h.headline = "Stopped".to_string();
+                                }
+                                h.subtitle = None;
+                                h.tick_ms =
+                                    self.engine.started_instant.elapsed().as_millis() as u64;
+                                Some(h.clone())
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                };
+                if let Some(snap) = hud_snap {
+                    self.engine.backend.update_hud(snap);
+                }
             }
         }
-        self.in_flight_actions.fetch_add(1, Ordering::AcqRel);
-        let _guard = InFlightGuard(&self.in_flight_actions);
+        let _guard = InFlightGuard { engine: self };
 
         let started = Instant::now();
         let elapsed = || started.elapsed().as_millis() as u64;
@@ -1898,9 +2235,7 @@ impl AgentEngine {
             },
 
             AgentAction::OpenApp { name_or_path, args } => {
-                if !self.config.read().safety.allow_shell_tool
-                    && is_shell_interpreter_app(name_or_path)
-                {
+                if !cfg.safety.allow_shell_tool && is_shell_interpreter_app(name_or_path) {
                     return ActionOutcome::failure(
                         "Shell/interpreter launch is disabled in config",
                         elapsed(),
@@ -1991,7 +2326,7 @@ impl AgentEngine {
             }
 
             AgentAction::RunCommand { command, shell } => {
-                if !self.config.read().safety.allow_shell_tool {
+                if !self.revision.read().config.safety.allow_shell_tool {
                     return ActionOutcome::failure("Shell tool is disabled in config", elapsed());
                 }
                 match self.backend.run_command(command, shell).await {
@@ -2306,8 +2641,22 @@ mod tests {
         let backend = Arc::new(MockPlatformBackend::new());
         let cfg = Config::default();
         let engine = AgentEngine::new(backend.clone(), cfg.clone());
+        // Install an active run entry so execute_single_action admission check passes.
+        let run_id = engine.next_run_id.fetch_add(1, Ordering::Relaxed) + 1;
+        let cancel = CancellationToken::new();
+        engine.run_state.lock().active = Some(ActiveRun {
+            run_id,
+            owner_device_id: None,
+            cancel: cancel.clone(),
+            action_cancel: Arc::new(AtomicBool::new(false)),
+            paused: Arc::new(AtomicBool::new(false)),
+            resume_notify: Arc::new(Notify::new()),
+            barge_in_queue: Arc::new(Mutex::new(Vec::new())),
+        });
         let out = engine
             .execute_single_action(
+                run_id,
+                &cancel,
                 &AgentAction::Annotate {
                     kind: skysurf_core::AnnotationKind::Callout,
                     x: 500.0,
@@ -2324,6 +2673,7 @@ mod tests {
                 &cfg,
             )
             .await;
+        engine.run_state.lock().active = None;
         assert!(out.ok);
         assert_eq!(backend.overlay_snapshot().annotations[0].duration_ms, 0);
 
@@ -2337,5 +2687,142 @@ mod tests {
             err.to_string().contains("interactive confirmation"),
             "{err}"
         );
+    }
+
+    #[tokio::test]
+    async fn read_screen_in_tool_batch_appends_observation_after_all_tool_results() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let recorded = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+        let recorded_srv = recorded.clone();
+
+        let resp_1 = json!({
+            "id": "chatcmpl-batch-1",
+            "model": "deepseek-v4.1-flash-1214",
+            "choices": [{
+                "finish_reason": "tool_calls",
+                "message": {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [
+                        {
+                            "id": "call_read",
+                            "type": "function",
+                            "function": {
+                                "name": "read_screen",
+                                "arguments": r#"{"reason":"inspect window"}"#
+                            }
+                        },
+                        {
+                            "id": "call_list",
+                            "type": "function",
+                            "function": {
+                                "name": "list_windows",
+                                "arguments": r#"{}"#
+                            }
+                        }
+                    ]
+                }
+            }]
+        })
+        .to_string();
+        let resp_2 = json!({
+            "id": "chatcmpl-batch-2",
+            "model": "deepseek-v4.1-flash-1214",
+            "choices": [{
+                "finish_reason": "tool_calls",
+                "message": {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [{
+                        "id": "call_done",
+                        "type": "function",
+                        "function": {
+                            "name": "done",
+                            "arguments": r#"{"summary":"Checked screen and windows"}"#
+                        }
+                    }]
+                }
+            }]
+        })
+        .to_string();
+        let queue = Arc::new(Mutex::new(std::collections::VecDeque::from(vec![
+            resp_1, resp_2,
+        ])));
+
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut raw = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                loop {
+                    let n = stream.read(&mut tmp).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&tmp[..n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let end = pos + 4;
+                            header_end = Some(end);
+                            let head = String::from_utf8_lossy(&raw[..end]);
+                            for line in head.lines() {
+                                if let Some((k, v)) = line.split_once(':') {
+                                    if k.trim().eq_ignore_ascii_case("content-length") {
+                                        content_len = v.trim().parse().unwrap_or(0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end {
+                        if raw.len() >= end + content_len {
+                            let body_bytes = &raw[end..end + content_len];
+                            if let Ok(val) = serde_json::from_slice::<serde_json::Value>(body_bytes)
+                            {
+                                recorded_srv.lock().push(val);
+                            }
+                            break;
+                        }
+                    }
+                }
+                let body = queue.lock().pop_front().unwrap_or_else(|| {
+                    r#"{"choices":[{"message":{"role":"assistant","content":"Done"}}]}"#.to_string()
+                });
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let mut cfg = Config::default();
+        cfg.llm.base_url = format!("http://{addr}/v1");
+        cfg.llm.api_key = "xpl_test_key".into();
+        cfg.decision.enabled = false;
+
+        let backend = Arc::new(MockPlatformBackend::new());
+        let engine = AgentEngine::new(backend, cfg);
+        let res = engine
+            .execute_command("inspect the open windows on screen".into())
+            .await
+            .unwrap();
+        assert!(res.completed);
+
+        let reqs = recorded.lock();
+        assert!(reqs.len() >= 2, "expected at least 2 LLM requests");
+        let msgs = reqs[1]["messages"].as_array().unwrap();
+        let roles: Vec<&str> = msgs
+            .iter()
+            .map(|m| m["role"].as_str().unwrap_or(""))
+            .collect();
+        // Find the assistant tool-call message and verify BOTH tool results precede the user observation.
+        let assist_idx = roles.iter().rposition(|r| *r == "assistant").unwrap();
+        assert_eq!(roles.get(assist_idx + 1), Some(&"tool"));
+        assert_eq!(roles.get(assist_idx + 2), Some(&"tool"));
+        assert_eq!(roles.get(assist_idx + 3), Some(&"user"));
     }
 }

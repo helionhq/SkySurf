@@ -1,28 +1,29 @@
 //! Native Win32 settings window (plain `CreateWindowExW` controls, no WebView).
 
-use crate::events::ShellEvent;
+use crate::events::{QuickSettingsPatch, ShellEvent};
 use crate::shell::Ui;
 use crate::util::{from_wide, wide};
 use skysurf_core::{AgentMode, BarPosition, Config, HotkeySpec, MODEL_PRESETS};
 use std::cell::RefCell;
 use std::path::PathBuf;
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{BOOL, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    CreateFontW, DeleteObject, GetSysColorBrush, MonitorFromPoint, SetBkMode, COLOR_WINDOW, HBRUSH,
-    HDC, HFONT, MONITOR_DEFAULTTOPRIMARY, TRANSPARENT,
+    CreateFontW, DeleteObject, GetSysColorBrush, InvalidateRect, MonitorFromPoint, ScreenToClient,
+    SetBkMode, COLOR_WINDOW, HBRUSH, HDC, HFONT, MONITOR_DEFAULTTOPRIMARY, TRANSPARENT,
 };
 use windows::Win32::UI::Controls::SetScrollInfo;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
-    AdjustWindowRectEx, CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect,
-    GetCursorPos, GetWindowTextLengthW, GetWindowTextW, LoadCursorW, MessageBoxW, RegisterClassExW,
-    ScrollWindowEx, SendMessageW, SetForegroundWindow, ShowWindow, BM_GETCHECK, BM_SETCHECK,
+    AdjustWindowRectEx, BeginDeferWindowPos, CreateWindowExW, DefWindowProcW, DeferWindowPos,
+    DestroyWindow, EndDeferWindowPos, EnumChildWindows, GetClientRect, GetCursorPos, GetParent,
+    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, LoadCursorW, MessageBoxW,
+    RegisterClassExW, SendMessageW, SetForegroundWindow, ShowWindow, BM_GETCHECK, BM_SETCHECK,
     BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CBS_DROPDOWN, CBS_DROPDOWNLIST, CB_ADDSTRING,
     CB_GETCURSEL, CB_SETCURSEL, CS_HREDRAW, CS_VREDRAW, ES_AUTOHSCROLL, ES_PASSWORD, HMENU,
     IDC_ARROW, MB_ICONERROR, MB_ICONWARNING, MB_OK, SB_LINEDOWN, SB_LINEUP, SB_PAGEDOWN, SB_PAGEUP,
     SB_THUMBPOSITION, SB_THUMBTRACK, SB_VERT, SCROLLBAR_COMMAND, SCROLLINFO, SIF_PAGE, SIF_POS,
-    SIF_RANGE, SW_ERASE, SW_INVALIDATE, SW_SCROLLCHILDREN, SW_SHOW, WINDOW_EX_STYLE, WINDOW_STYLE,
+    SIF_RANGE, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_SHOW, WINDOW_EX_STYLE, WINDOW_STYLE,
     WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLORSTATIC, WM_DESTROY, WM_MOUSEWHEEL, WM_SETFONT,
     WM_VSCROLL, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE, WS_EX_CONTROLPARENT,
     WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
@@ -37,11 +38,12 @@ const EM_SETPASSWORDCHAR: u32 = 0x00CC;
 const BST_CHECKED: usize = 1;
 const MASK_CHAR: usize = 0x25CF; // ●
 
-const EFFORTS: [(&str, &str); 4] = [
+const EFFORTS: [(&str, &str); 5] = [
     ("(provider default)", ""),
     ("none", "none"),
     ("low", "low"),
     ("high", "high"),
+    ("max", "max"),
 ];
 const MODES: [(&str, AgentMode); 3] = [
     ("Drive (autonomous)", AgentMode::Drive),
@@ -71,9 +73,13 @@ struct SettingsState {
     path: PathBuf,
     ctrls: Controls,
     events: tokio::sync::mpsc::UnboundedSender<ShellEvent>,
+    /// Index initially selected in the effort dropdown (used to preserve unrecognized values
+    /// unless the user explicitly chooses a different item).
+    initial_effort_idx: usize,
     scroll_y: i32,
     scroll_max: i32,
     scroll_step: i32,
+    wheel_accum: i32,
 }
 
 thread_local! {
@@ -140,7 +146,13 @@ pub fn open(ui: &Ui, config: Config, path: PathBuf) {
         let s = dx.max(96) as f32 / 96.0;
         let px = |v: i32| (v as f32 * s).round() as i32;
 
-        let client_w = px(540);
+        // Load the persisted TOML baseline (without runtime env overrides) when opening so
+        // saving unrelated settings never writes environment API keys back to config.toml.
+        let config = Config::load_persisted_or_default(Some(&path))
+            .map(|(c, _)| c)
+            .unwrap_or(config);
+
+        let desired_client_w = px(540);
         let row_h = px(26);
         let gap = px(10);
         let rows = 12;
@@ -150,14 +162,14 @@ pub fn open(ui: &Ui, config: Config, path: PathBuf) {
         let mut rc = RECT {
             left: 0,
             top: 0,
-            right: client_w,
+            right: desired_client_w,
             bottom: client_h,
         };
         let _ = AdjustWindowRectEx(&mut rc, style, false, ex);
         let desired_w = rc.right - rc.left;
         let desired_h = rc.bottom - rc.top;
         let mon = crate::capture::monitor_info(crate::util::hmonitor_to_isize(hmon));
-        let max_w = (mon.work_area.width - px(16)).max(px(320));
+        let max_w = (mon.work_area.width - px(16)).max(px(280));
         let max_h = (mon.work_area.height - px(16)).max(px(260));
         let needs_scroll = desired_h > max_h;
         if needs_scroll {
@@ -186,6 +198,13 @@ pub fn open(ui: &Ui, config: Config, path: PathBuf) {
             tracing::warn!("failed to create settings window");
             return;
         };
+
+        // Measure the ACTUAL client rectangle after OS/work-area clamping so labels, inputs,
+        // and Save/Cancel buttons always fit inside the visible width even at high DPI.
+        let mut crc = RECT::default();
+        let _ = GetClientRect(hwnd, &mut crc);
+        let client_w = (crc.right - crc.left).max(px(260));
+        let page_h = (crc.bottom - crc.top).max(1);
 
         let font = CreateFontW(
             -px(15),
@@ -234,10 +253,11 @@ pub fn open(ui: &Ui, config: Config, path: PathBuf) {
             hw
         };
 
-        let label_x = px(18);
-        let label_w = px(170);
-        let field_x = px(196);
-        let field_w = client_w - field_x - px(18);
+        let pad_x = px(14);
+        let label_x = pad_x;
+        let label_w = px(170).min((client_w * 34) / 100).max(px(90));
+        let field_x = label_x + label_w + px(8);
+        let field_w = (client_w - field_x - pad_x).max(px(110));
         let mut y = px(18);
         let mut next_row = || {
             let cur = y;
@@ -310,8 +330,8 @@ pub fn open(ui: &Ui, config: Config, path: PathBuf) {
             WINDOW_EX_STYLE(0),
             field_x,
             r,
+            px(160).min(field_w),
             px(160),
-            px(140),
             2003,
         );
         for (label_text, _) in EFFORTS {
@@ -379,7 +399,7 @@ pub fn open(ui: &Ui, config: Config, path: PathBuf) {
             WS_EX_CLIENTEDGE,
             field_x,
             r,
-            px(220),
+            px(220).min(field_w),
             row_h,
             2007,
         );
@@ -393,7 +413,7 @@ pub fn open(ui: &Ui, config: Config, path: PathBuf) {
             WS_EX_CLIENTEDGE,
             field_x,
             r,
-            px(220),
+            px(220).min(field_w),
             row_h,
             2008,
         );
@@ -407,7 +427,7 @@ pub fn open(ui: &Ui, config: Config, path: PathBuf) {
             WINDOW_EX_STYLE(0),
             field_x,
             r,
-            px(160),
+            px(160).min(field_w),
             px(120),
             2009,
         );
@@ -429,7 +449,7 @@ pub fn open(ui: &Ui, config: Config, path: PathBuf) {
             WINDOW_EX_STYLE(0),
             field_x,
             r,
-            px(220),
+            px(220).min(field_w),
             px(140),
             2010,
         );
@@ -464,19 +484,20 @@ pub fn open(ui: &Ui, config: Config, path: PathBuf) {
             WINDOW_EX_STYLE(0),
             label_x,
             r,
-            client_w - 2 * label_x,
+            (client_w - 2 * label_x).max(px(120)),
             row_h,
             0,
         );
 
         let by = client_h - px(48);
-        let bw = px(110);
+        let btn_gap = px(10);
+        let bw = px(110).min(((client_w - 2 * pad_x - btn_gap) / 2).max(px(72)));
         child(
             w!("BUTTON"),
             "Save",
             (BS_DEFPUSHBUTTON as u32) | WS_TABSTOP.0,
             WINDOW_EX_STYLE(0),
-            client_w - px(18) - 2 * bw - px(10),
+            (client_w - pad_x - 2 * bw - btn_gap).max(pad_x),
             by,
             bw,
             px(32),
@@ -487,7 +508,7 @@ pub fn open(ui: &Ui, config: Config, path: PathBuf) {
             "Cancel",
             (BS_PUSHBUTTON as u32) | WS_TABSTOP.0,
             WINDOW_EX_STYLE(0),
-            client_w - px(18) - bw,
+            (client_w - pad_x - bw).max(pad_x + bw + btn_gap),
             by,
             bw,
             px(32),
@@ -509,9 +530,6 @@ pub fn open(ui: &Ui, config: Config, path: PathBuf) {
         };
         let mut scroll_max = 0;
         if needs_scroll {
-            let mut crc = RECT::default();
-            let _ = GetClientRect(hwnd, &mut crc);
-            let page_h = (crc.bottom - crc.top).max(1);
             scroll_max = (client_h - page_h).max(0);
             let si = SCROLLINFO {
                 cbSize: std::mem::size_of::<SCROLLINFO>() as u32,
@@ -533,9 +551,11 @@ pub fn open(ui: &Ui, config: Config, path: PathBuf) {
                 path,
                 ctrls,
                 events: ui.shared.events.clone(),
+                initial_effort_idx: ei,
                 scroll_y: 0,
                 scroll_max,
                 scroll_step: row_h + gap,
+                wheel_accum: 0,
             });
         });
         let _ = ShowWindow(hwnd, SW_SHOW);
@@ -563,11 +583,12 @@ fn error_box(hwnd: HWND, text: &str, warning: bool) {
 
 fn save(hwnd: HWND) {
     // Copy what we need out of the RefCell: MessageBoxW below re-enters the window procedure.
-    let Some((c, initial, path, events)) = SETTINGS.with(|s| {
+    let Some((c, initial, initial_effort_idx, path, events)) = SETTINGS.with(|s| {
         s.borrow().as_ref().map(|st| {
             (
                 st.ctrls,
                 st.config.clone(),
+                st.initial_effort_idx,
                 st.path.clone(),
                 st.events.clone(),
             )
@@ -614,9 +635,9 @@ fn save(hwnd: HWND) {
         return;
     }
 
-    // Read the latest on-disk configuration and apply ONLY fields actually edited in this dialog,
-    // reporting a conflict instead of silently clobbering concurrent Control Center edits.
-    let mut cfg = match Config::load_or_default(Some(&path)) {
+    // Read the latest PERSISTED on-disk configuration (without runtime env overrides) to validate
+    // conflicts and merged hotkeys before submitting the patch to the single serialized config writer.
+    let mut cfg = match Config::load_persisted_or_default(Some(&path)) {
         Ok((latest, _)) => latest,
         Err(e) => {
             error_box(
@@ -635,11 +656,16 @@ fn save(hwnd: HWND) {
     } else {
         model_text
     };
-    let ei = send(c.effort, CB_GETCURSEL, 0, 0);
-    let new_effort = EFFORTS
-        .get(ei.max(0) as usize)
-        .map(|(_, val)| (*val).to_string())
-        .unwrap_or_else(|| initial.llm.reasoning_effort.clone());
+    let ei = send(c.effort, CB_GETCURSEL, 0, 0).max(0) as usize;
+    let effort_changed = ei != initial_effort_idx;
+    let new_effort = if effort_changed {
+        EFFORTS
+            .get(ei)
+            .map(|(_, val)| (*val).to_string())
+            .unwrap_or_else(|| initial.llm.reasoning_effort.clone())
+    } else {
+        initial.llm.reasoning_effort.clone()
+    };
     let new_voice_key = get_text(c.voice_key).trim().to_string();
     let new_subq_key = get_text(c.subq_key).trim().to_string();
     let new_subq_enabled = send(c.subq_enabled, BM_GETCHECK, 0, 0) as usize == BST_CHECKED;
@@ -659,19 +685,18 @@ fn save(hwnd: HWND) {
     let dec_profile_changed =
         cfg.providers.active_decision_id != initial.providers.active_decision_id;
 
+    let mut patch = QuickSettingsPatch {
+        base_active_llm_id: initial.providers.active_llm_id.clone(),
+        base_active_decision_id: initial.providers.active_decision_id.clone(),
+        ..QuickSettingsPatch::default()
+    };
+
     if new_llm_key != initial.llm.api_key {
         if llm_profile_changed || cfg.llm.api_key != initial.llm.api_key {
             conflicts.push("LLM API key / active LLM provider");
         } else {
             cfg.llm.api_key = new_llm_key.clone();
-            if let Some(p) = cfg
-                .providers
-                .llm_providers
-                .iter_mut()
-                .find(|p| p.id == cfg.providers.active_llm_id)
-            {
-                p.api_key = new_llm_key;
-            }
+            patch.llm_api_key = Some(new_llm_key);
         }
     }
     if new_model != initial.llm.model {
@@ -679,17 +704,10 @@ fn save(hwnd: HWND) {
             conflicts.push("LLM model");
         } else {
             cfg.llm.model = new_model.clone();
-            if let Some(p) = cfg
-                .providers
-                .llm_providers
-                .iter_mut()
-                .find(|p| p.id == cfg.providers.active_llm_id)
-            {
-                p.model = new_model;
-            }
+            patch.llm_model = Some(new_model);
         }
     }
-    if !new_effort.eq_ignore_ascii_case(initial.llm.reasoning_effort.trim()) {
+    if effort_changed && !new_effort.eq_ignore_ascii_case(initial.llm.reasoning_effort.trim()) {
         if llm_profile_changed
             || !cfg
                 .llm
@@ -699,21 +717,15 @@ fn save(hwnd: HWND) {
             conflicts.push("Reasoning effort");
         } else {
             cfg.llm.reasoning_effort = new_effort.clone();
-            if let Some(p) = cfg
-                .providers
-                .llm_providers
-                .iter_mut()
-                .find(|p| p.id == cfg.providers.active_llm_id)
-            {
-                p.reasoning_effort = new_effort;
-            }
+            patch.llm_reasoning_effort = Some(new_effort);
         }
     }
     if new_voice_key != initial.voice.api_key {
         if cfg.voice.api_key != initial.voice.api_key {
             conflicts.push("AssemblyAI API key");
         } else {
-            cfg.voice.api_key = new_voice_key;
+            cfg.voice.api_key = new_voice_key.clone();
+            patch.voice_api_key = Some(new_voice_key);
         }
     }
     if new_subq_key != initial.decision.api_key {
@@ -721,14 +733,7 @@ fn save(hwnd: HWND) {
             conflicts.push("SubQ API key / active decision provider");
         } else {
             cfg.decision.api_key = new_subq_key.clone();
-            if let Some(p) = cfg
-                .providers
-                .decision_providers
-                .iter_mut()
-                .find(|p| p.id == cfg.providers.active_decision_id)
-            {
-                p.api_key = new_subq_key;
-            }
+            patch.decision_api_key = Some(new_subq_key);
         }
     }
     if new_subq_enabled != initial.decision.enabled {
@@ -736,20 +741,23 @@ fn save(hwnd: HWND) {
             conflicts.push("SubQ enabled toggle");
         } else {
             cfg.decision.enabled = new_subq_enabled;
+            patch.decision_enabled = Some(new_subq_enabled);
         }
     }
     if voice_hk != initial.hotkeys.voice_toggle {
         if cfg.hotkeys.voice_toggle != initial.hotkeys.voice_toggle {
             conflicts.push("Voice hotkey");
         } else {
-            cfg.hotkeys.voice_toggle = voice_hk;
+            cfg.hotkeys.voice_toggle = voice_hk.clone();
+            patch.voice_hotkey = Some(voice_hk);
         }
     }
     if text_hk != initial.hotkeys.text_input {
         if cfg.hotkeys.text_input != initial.hotkeys.text_input {
             conflicts.push("Text hotkey");
         } else {
-            cfg.hotkeys.text_input = text_hk;
+            cfg.hotkeys.text_input = text_hk.clone();
+            patch.text_hotkey = Some(text_hk);
         }
     }
     if new_bar != initial.hud.bar_position {
@@ -757,6 +765,7 @@ fn save(hwnd: HWND) {
             conflicts.push("HUD bar position");
         } else {
             cfg.hud.bar_position = new_bar;
+            patch.bar_position = Some(new_bar);
         }
     }
     if new_mode != initial.general.mode {
@@ -764,6 +773,7 @@ fn save(hwnd: HWND) {
             conflicts.push("Default mode");
         } else {
             cfg.general.mode = new_mode;
+            patch.mode = Some(new_mode);
         }
     }
 
@@ -779,15 +789,100 @@ fn save(hwnd: HWND) {
         return;
     }
 
-    if let Err(e) = cfg.save(&path) {
-        error_box(hwnd, &format!("Could not save settings:\n{e:#}"), false);
+    // Validate the MERGED hotkey pair so disjoint concurrent edits (e.g. Control Center changed
+    // text hotkey to match our new voice hotkey) cannot save a colliding pair.
+    if let (Ok(mv), Ok(mt)) = (
+        HotkeySpec::parse(&cfg.hotkeys.voice_toggle),
+        HotkeySpec::parse(&cfg.hotkeys.text_input),
+    ) {
+        if mv.ctrl == mt.ctrl
+            && mv.alt == mt.alt
+            && mv.shift == mt.shift
+            && mv.win == mt.win
+            && mv.vk_code == mt.vk_code
+        {
+            error_box(
+                hwnd,
+                "Merged voice and text hotkeys collide with a binding changed in the Control Center.\n\nChoose distinct hotkeys before saving.",
+                true,
+            );
+            return;
+        }
+    }
+
+    cfg.ensure_decision_profile_selectable_when_enabled();
+    let report = cfg.validate(path.clone());
+    if !report.errors.is_empty() {
+        error_box(hwnd, &report.errors.join("\n"), true);
         return;
     }
-    tracing::info!("settings saved to {}", path.display());
-    let _ = events.send(ShellEvent::ConfigUpdated(cfg));
+
+    // Emit the explicit patch to the coordinator so ALL config.toml writes happen through one
+    // serialized commit lock (eliminating multi-writer races with pairing/revocation/Control Center).
+    let _ = events.send(ShellEvent::QuickSettingsSubmitted(Box::new(patch)));
     unsafe {
         let _ = DestroyWindow(hwnd);
     }
+}
+
+/// Moves EVERY direct child window of `parent` vertically by `delta` pixels (including controls
+/// like Save/Cancel that start below the client viewport, which `ScrollWindowEx(SW_SCROLLCHILDREN)`
+/// leaves behind).
+unsafe fn move_children_by(parent: HWND, delta: i32) {
+    struct CollectCtx {
+        parent: HWND,
+        children: Vec<HWND>,
+    }
+    let mut ctx = CollectCtx {
+        parent,
+        children: Vec::new(),
+    };
+    unsafe extern "system" fn collect_child(child: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = &mut *(lparam.0 as *mut CollectCtx);
+        if GetParent(child).ok() == Some(ctx.parent) {
+            ctx.children.push(child);
+        }
+        BOOL(1)
+    }
+    let _ = EnumChildWindows(
+        parent,
+        Some(collect_child),
+        LPARAM(&mut ctx as *mut CollectCtx as isize),
+    );
+    if ctx.children.is_empty() {
+        return;
+    }
+    let Ok(mut hdwp) = BeginDeferWindowPos(ctx.children.len() as i32) else {
+        return;
+    };
+    for child in ctx.children {
+        // Only reposition direct children of the dialog (skip internal combo-box edit controls).
+        let mut r = RECT::default();
+        if GetWindowRect(child, &mut r).is_err() {
+            continue;
+        }
+        let mut pt = POINT {
+            x: r.left,
+            y: r.top,
+        };
+        if !ScreenToClient(parent, &mut pt).as_bool() {
+            continue;
+        }
+        if let Ok(next) = DeferWindowPos(
+            hdwp,
+            child,
+            HWND::default(),
+            pt.x,
+            pt.y + delta,
+            0,
+            0,
+            SWP_NOZORDER | SWP_NOSIZE | SWP_NOACTIVATE,
+        ) {
+            hdwp = next;
+        }
+    }
+    let _ = EndDeferWindowPos(hdwp);
+    let _ = InvalidateRect(parent, None, true);
 }
 
 fn scroll_to(hwnd: HWND, new_pos: i32) {
@@ -812,16 +907,7 @@ fn scroll_to(hwnd: HWND, new_pos: i32) {
     });
     if delta != 0 {
         unsafe {
-            let _ = ScrollWindowEx(
-                hwnd,
-                0,
-                delta,
-                None,
-                None,
-                None,
-                None,
-                SW_SCROLLCHILDREN | SW_INVALIDATE | SW_ERASE,
-            );
+            move_children_by(hwnd, delta);
         }
     }
 }
@@ -888,12 +974,18 @@ unsafe extern "system" fn settings_wndproc(
         WM_MOUSEWHEEL => {
             let delta = ((wparam.0 >> 16) as u16) as i16;
             let target = SETTINGS.with(|s| {
-                let borrow = s.borrow();
-                let st = borrow.as_ref()?;
+                let mut borrow = s.borrow_mut();
+                let st = borrow.as_mut()?;
                 if st.scroll_max <= 0 {
                     return None;
                 }
-                let steps = -(delta as i32) / 120;
+                // Accumulate partial high-resolution wheel/trackpad deltas across messages.
+                st.wheel_accum = st.wheel_accum.saturating_add(delta as i32);
+                let steps = -st.wheel_accum / 120;
+                st.wheel_accum %= 120;
+                if steps == 0 {
+                    return None;
+                }
                 Some(st.scroll_y + steps * st.scroll_step)
             });
             if let Some(pos) = target {

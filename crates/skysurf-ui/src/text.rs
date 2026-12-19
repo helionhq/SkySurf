@@ -271,23 +271,32 @@ impl TextEngine {
         let budget = max_w - ell_w;
         let mut w = 0.0;
         let mut kept: Vec<char> = Vec::new();
+        let mut next: Option<char> = None;
         for ch in clean.chars().rev() {
-            let adv = self.glyph(kind, px, ch).metrics.advance_width;
+            let mut adv = self.glyph(kind, px, ch).metrics.advance_width;
+            if let Some(n) = next {
+                adv += self.kern(kind, px, ch, n);
+            }
             if w + adv > budget {
                 break;
             }
             w += adv;
             kept.push(ch);
+            next = Some(ch);
         }
-        let tail: String = kept.into_iter().rev().collect();
-        let mut out = String::with_capacity(tail.len() + 3);
-        out.push(ELLIPSIS);
-        out.push_str(tail.trim_start());
-        out
+        kept.reverse();
+        while !kept.is_empty() {
+            let tail: String = kept.iter().collect();
+            let candidate = format!("{ELLIPSIS}{}", tail.trim_start());
+            if self.measure(kind, px, &candidate) <= max_w {
+                return candidate;
+            }
+            kept.remove(0);
+        }
+        ELLIPSIS.to_string()
     }
 
-    /// Keeps both the beginning and end of `text` visible with a middle `…` when it overflows
-    /// (used for security confirmation prompts so command targets at the end are never hidden).
+    /// Keeps both the beginning and end of `text` visible with a middle `…` when it overflows.
     pub fn ellipsize_middle(&self, kind: FontKind, px: f32, text: &str, max_w: f32) -> String {
         let clean: String = text.chars().map(sanitize).collect();
         let clean = clean.trim();
@@ -305,7 +314,7 @@ impl TextEngine {
         // Allocate ~45% to the head (action/command verb) and ~55% to the tail (target path/args).
         let head_budget = budget * 0.45;
         let tail_budget = budget - head_budget;
-        let mut head = String::new();
+        let mut head_chars: Vec<char> = Vec::new();
         let mut hw = 0.0;
         let mut prev: Option<char> = None;
         for ch in clean.chars() {
@@ -317,21 +326,100 @@ impl TextEngine {
                 break;
             }
             hw += adv;
-            head.push(ch);
+            head_chars.push(ch);
             prev = Some(ch);
         }
-        let mut tail_chars = Vec::new();
+        let mut tail_chars: Vec<char> = Vec::new();
         let mut tw = 0.0;
+        let mut next: Option<char> = None;
         for ch in clean.chars().rev() {
-            let adv = self.glyph(kind, px, ch).metrics.advance_width;
+            let mut adv = self.glyph(kind, px, ch).metrics.advance_width;
+            if let Some(n) = next {
+                adv += self.kern(kind, px, ch, n);
+            }
             if tw + adv > tail_budget {
                 break;
             }
             tw += adv;
             tail_chars.push(ch);
+            next = Some(ch);
         }
-        let tail: String = tail_chars.into_iter().rev().collect();
-        format!("{}{ELLIPSIS}{}", head.trim_end(), tail.trim_start())
+        tail_chars.reverse();
+        loop {
+            let head: String = head_chars.iter().collect();
+            let tail: String = tail_chars.iter().collect();
+            let assembled = format!("{}{ELLIPSIS}{}", head.trim_end(), tail.trim_start());
+            if self.measure(kind, px, &assembled) <= max_w {
+                return assembled;
+            }
+            if !tail_chars.is_empty() {
+                tail_chars.remove(0);
+            } else if !head_chars.is_empty() {
+                head_chars.pop();
+            } else {
+                return ELLIPSIS.to_string();
+            }
+        }
+    }
+
+    /// Wraps `text` into lines each no wider than `max_w` WITHOUT truncating or dropping any
+    /// characters (splitting long tokens like file paths across lines when needed).
+    /// Used for security confirmation prompts so every argument remains readable before approval.
+    pub fn wrap_untruncated(&self, kind: FontKind, px: f32, text: &str, max_w: f32) -> Vec<String> {
+        let mut lines: Vec<String> = Vec::new();
+        if max_w <= 0.0 {
+            return lines;
+        }
+        for para in text.split('\n') {
+            let clean: String = para.chars().map(sanitize).collect();
+            let words: Vec<&str> = clean.split_whitespace().collect();
+            if words.is_empty() {
+                if !lines.is_empty() {
+                    lines.push(String::new());
+                }
+                continue;
+            }
+            let mut cur = String::new();
+            for word in words {
+                if cur.is_empty() {
+                    if self.measure(kind, px, word) <= max_w {
+                        cur.push_str(word);
+                    } else {
+                        for ch in word.chars() {
+                            let mut cand = cur.clone();
+                            cand.push(ch);
+                            if !cur.is_empty() && self.measure(kind, px, &cand) > max_w {
+                                lines.push(std::mem::take(&mut cur));
+                            }
+                            cur.push(ch);
+                        }
+                    }
+                } else {
+                    let cand = format!("{cur} {word}");
+                    if self.measure(kind, px, &cand) <= max_w {
+                        cur = cand;
+                    } else {
+                        lines.push(std::mem::take(&mut cur));
+                        if self.measure(kind, px, word) <= max_w {
+                            cur.push_str(word);
+                        } else {
+                            for ch in word.chars() {
+                                let mut c2 = cur.clone();
+                                c2.push(ch);
+                                if !cur.is_empty() && self.measure(kind, px, &c2) > max_w {
+                                    lines.push(std::mem::take(&mut cur));
+                                }
+                                cur.push(ch);
+                            }
+                        }
+                    }
+                }
+            }
+            if !cur.is_empty() {
+                lines.push(cur);
+            }
+        }
+        lines
     }
 
     /// Greedy word wrap into at most `max_lines` lines, each no wider than `max_w`.

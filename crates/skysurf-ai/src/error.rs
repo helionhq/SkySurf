@@ -82,6 +82,9 @@ impl AiError {
         if err.is_builder() {
             return AiError::InvalidRequest(err.to_string());
         }
+        if err.is_redirect() {
+            return AiError::InvalidRequest(format!("redirect refused: {err}"));
+        }
         if err.is_decode() {
             return AiError::Parse(err.to_string());
         }

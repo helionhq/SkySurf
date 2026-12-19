@@ -786,7 +786,7 @@ fn risk_level_from_answer(a: &Answer) -> (RiskLevel, String) {
         let tied_max_level = a
             .probabilities
             .iter()
-            .filter(|(_, p)| p.is_finite() && (**p - max_prob).abs() <= 1e-12)
+            .filter(|(_, p)| p.is_finite() && **p == max_prob)
             .filter_map(|(key, _)| key_to_level(a, key))
             .max();
         if let Some(i) = tied_max_level {

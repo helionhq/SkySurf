@@ -55,11 +55,17 @@ jobs:
               throw "Failed to resolve HEAD commit."
             }
             $existingTagSha = git rev-parse --verify --quiet "refs/tags/$tag^{commit}" 2>$null
-            if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($existingTagSha)) {
+            $revExit = $LASTEXITCODE
+            if ($revExit -eq 0 -and -not [string]::IsNullOrWhiteSpace($existingTagSha)) {
               $existingTagSha = $existingTagSha.Trim()
               if ($existingTagSha -ne $headSha) {
                 throw "Explicit tag '$tag' already points to $existingTagSha, which does not match HEAD ($headSha)."
               }
+            } elseif ($revExit -eq 1) {
+              # Expected when an explicit manual tag does not exist yet.
+              $global:LASTEXITCODE = 0
+            } else {
+              throw "Unexpected git error while checking tag '$tag' (exit code $revExit)."
             }
           } elseif ($env:REF_TYPE -eq "tag") {
             $tag = $env:REF_NAME

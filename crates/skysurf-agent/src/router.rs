@@ -90,12 +90,12 @@ fn interpret_subq_decision(d: TriageDecision, active_mode: AgentMode, cfg: &Conf
     let min_conf = cfg.decision.fast_route_confidence.clamp(0.4, 0.99);
 
     // If SubQ confidently identified a direct single local command in Drive mode, execute with 0 LLM calls.
-    // For ScrollUp/ScrollDown hints, require `!d.needs_ui_tree` so pane-targeted requests
-    // ("scroll down in the chat pane") go to the UI/vision planner instead of blind cursor scrolling.
+    // For ScrollUp/ScrollDown hints, require neither UI tree nor screenshot observation so
+    // pane-targeted requests ("scroll down in the chat pane") go to the visual planner instead.
     let scroll_needs_context = matches!(
         d.fast_command,
         FastCommandHint::ScrollUp | FastCommandHint::ScrollDown
-    ) && d.needs_ui_tree;
+    ) && (d.needs_ui_tree || d.needs_screenshot);
     if active_mode == AgentMode::Drive
         && d.route == IntentRoute::FastLocalCommand
         && d.route_confidence >= min_conf
