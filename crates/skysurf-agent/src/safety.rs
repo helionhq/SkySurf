@@ -236,14 +236,55 @@ fn contains_destructive_command_inner(text: &str, depth: u8) -> bool {
         return true;
     }
     let lower = text.to_ascii_lowercase();
-    for segment in lower.split(['\n', '\r', ';', '|', '&', '`']) {
-        let mut s = segment.trim();
-        // Strip leading subshell / prompt markers (`$(`, `(`, `&`, `.`) and surrounding quotes.
-        s = s.trim_start_matches(['(', '$', ' ']);
+    // Split on statement, pipeline, subexpression, and block delimiters so destructive commands
+    // inside PowerShell/shell blocks such as `if (Test-Path ...) { Remove-Item ... }` are always
+    // inspected at their command-token boundary.
+    for raw_segment in lower.split(['\n', '\r', ';', '|', '&', '`', '{', '}', '(', ')']) {
+        let mut s = raw_segment.trim();
+        // Strip leading subshell / prompt / invocation markers (`$`, `.`, `@`, `!`) and quotes.
+        s = s.trim_start_matches(['$', '.', '@', '!', ' ']);
         if (s.starts_with('"') && s.ends_with('"') && s.len() >= 2)
             || (s.starts_with('\'') && s.ends_with('\'') && s.len() >= 2)
         {
             s = s[1..s.len() - 1].trim();
+        }
+        if s.is_empty() {
+            continue;
+        }
+        // Unwrap leading shell/batch control-flow keywords (e.g. `then rm ...`, `do del ...`,
+        // `if exist foo.txt del /f foo.txt`, `for %f in ... do del %f`).
+        if let Some(after_do) = s.find(" do ") {
+            let tail = s[after_do + 4..].trim();
+            if !tail.is_empty() && contains_destructive_command_inner(tail, depth + 1) {
+                return true;
+            }
+        }
+        loop {
+            let (kw, rest) = split_leading_token(s);
+            match kw {
+                "then" | "else" | "do" | "try" | "catch" | "finally" if !rest.is_empty() => {
+                    s = rest;
+                }
+                "if" if !rest.is_empty() => {
+                    // CMD `if [not] exist <path> <cmd>` or `if [not] defined <var> <cmd>`
+                    let mut r = rest;
+                    let (t1, r1) = split_leading_token(r);
+                    if t1 == "not" && !r1.is_empty() {
+                        r = r1;
+                    }
+                    let (cond, after_cond) = split_leading_token(r);
+                    if matches!(cond, "exist" | "defined" | "errorlevel") && !after_cond.is_empty()
+                    {
+                        let (_arg, cmd_rest) = split_leading_token(after_cond);
+                        if !cmd_rest.is_empty() {
+                            s = cmd_rest;
+                            continue;
+                        }
+                    }
+                    break;
+                }
+                _ => break,
+            }
         }
         if s.is_empty() {
             continue;
@@ -256,19 +297,12 @@ fn contains_destructive_command_inner(text: &str, depth: u8) -> bool {
         }
         // Extract the leading command token (preserving quoted executable paths like `"C:\...\powershell.exe"`).
         let (first_tok, rest) = split_leading_token(s);
-        let cmd_name = first_tok
+        let stripped = first_tok
             .trim_matches(['"', '\''])
             .rsplit(['\\', '/'])
             .next()
-            .unwrap_or(first_tok)
-            .strip_suffix(".exe")
-            .unwrap_or_else(|| {
-                first_tok
-                    .trim_matches(['"', '\''])
-                    .rsplit(['\\', '/'])
-                    .next()
-                    .unwrap_or(first_tok)
-            });
+            .unwrap_or(first_tok);
+        let cmd_name = stripped.strip_suffix(".exe").unwrap_or(stripped);
         // Also handle `del/f` (slash switch glued directly to command).
         let cmd_base = cmd_name.split('/').next().unwrap_or(cmd_name);
         if DESTRUCTIVE_CMD_TOKENS.contains(&cmd_base) {
@@ -907,6 +941,42 @@ mod tests {
         assert!(matches!(
             quick_heuristic_risk(&prose, &[], Some(&browser)),
             LocalRisk::AlwaysSafe
+        ));
+
+        // Destructive commands inside PowerShell/batch blocks MUST remain DefinitelyHigh.
+        let ps_if_block = AgentAction::RunCommand {
+            command: "if (Test-Path 'C:\\temp\\old.txt') { Remove-Item 'C:\\temp\\old.txt' }"
+                .into(),
+            shell: "powershell".into(),
+        };
+        assert!(matches!(
+            quick_heuristic_risk(&ps_if_block, &[], None),
+            LocalRisk::DefinitelyHigh(_)
+        ));
+        let ps_foreach = AgentAction::RunCommand {
+            command: "Get-ChildItem C:\\tmp | ForEach-Object { Remove-Item $_.FullName -Force }"
+                .into(),
+            shell: "powershell".into(),
+        };
+        assert!(matches!(
+            quick_heuristic_risk(&ps_foreach, &[], None),
+            LocalRisk::DefinitelyHigh(_)
+        ));
+        let cmd_if_exist = AgentAction::RunCommand {
+            command: "if exist C:\\temp\\old.txt del /f C:\\temp\\old.txt".into(),
+            shell: "cmd".into(),
+        };
+        assert!(matches!(
+            quick_heuristic_risk(&cmd_if_exist, &[], None),
+            LocalRisk::DefinitelyHigh(_)
+        ));
+        let cmd_for_do = AgentAction::RunCommand {
+            command: "for %f in (*.tmp) do del /q %f".into(),
+            shell: "cmd".into(),
+        };
+        assert!(matches!(
+            quick_heuristic_risk(&cmd_for_do, &[], None),
+            LocalRisk::DefinitelyHigh(_)
         ));
     }
 }

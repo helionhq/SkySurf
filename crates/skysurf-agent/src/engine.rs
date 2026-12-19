@@ -1356,6 +1356,7 @@ impl AgentEngine {
             .await;
         let mut settle_prev_frame = initial_snapshot.frame.clone();
         let mut safety_frame = initial_snapshot.frame.clone();
+        let mut observed_monitor_bounds = initial_snapshot.monitor.bounds;
         let mut last_ui_elements: Vec<UiElement> = initial_snapshot.ui_elements.clone();
         let mut last_active_window: Option<WindowInfo> = initial_snapshot.active_window.clone();
         session.push_initial_turn(utterance, &initial_snapshot);
@@ -1729,23 +1730,95 @@ impl AgentEngine {
                     continue;
                 }
 
+                // If a previous action in this batch changed focus/window (`safety_frame.is_none()`)
+                // and the foreground window moved to a DIFFERENT monitor than the one whose
+                // screenshot produced this batch's coordinates, stop the batch before executing
+                // any coordinate-bearing action so clicks/scrolls never land on the wrong screen.
+                let uses_coords = matches!(
+                    action,
+                    AgentAction::Click { .. }
+                        | AgentAction::Drag { .. }
+                        | AgentAction::MoveMouse { .. }
+                        | AgentAction::Annotate { .. }
+                        | AgentAction::Scroll { x: Some(_), .. }
+                        | AgentAction::Scroll { y: Some(_), .. }
+                );
+                if safety_frame.is_none() && uses_coords {
+                    let live_mon = self.backend.active_monitor().bounds;
+                    if live_mon != observed_monitor_bounds {
+                        for rem in &response.tool_calls[tc_idx..] {
+                            session.push_tool_result(
+                                &rem.id,
+                                &rem.name,
+                                json!({
+                                    "ok": false,
+                                    "skipped": true,
+                                    "message": "Skipped: foreground window moved to a different monitor; inspect the updated screen before using coordinates."
+                                })
+                                .to_string(),
+                            );
+                        }
+                        need_refresh_screen = true;
+                        break;
+                    }
+                }
+
                 // Safety checkpoint gate (Drive mode only, cancellation-aware)
                 if effective_mode == AgentMode::Drive {
                     // If a previous action in this batch changed window/desktop state and
-                    // invalidated `safety_frame`, refresh the screenshot before visual review
-                    // (otherwise unverified clicks fail closed to confirmation).
+                    // invalidated `safety_frame`, refresh ONLY the visual screenshot for SubQ
+                    // WITHOUT committing new monitor bounds (so pending batch coordinates keep
+                    // their observed monitor). If capture reveals a different monitor on a
+                    // coordinate action, stop the batch so the model replans on the new screen.
                     if safety_frame.is_none()
                         && cfg.safety.require_confirm_high_risk
                         && cfg.decision.safety_gate_enabled
                         && subq.is_some()
                         && action.mutates_desktop()
                     {
-                        let (fresh, _) = self
-                            .capture_desktop_snapshot(cfg, true, false, None, &cancel)
-                            .await;
-                        if fresh.frame.is_some() {
-                            safety_frame = fresh.frame;
-                            last_active_window = fresh.active_window;
+                        let fresh_res = tokio::select! {
+                            _ = cancel.cancelled() => {
+                                return Ok(TaskResult {
+                                    completed: false,
+                                    cancelled: true,
+                                    summary: "Stopped".to_string(),
+                                    steps_taken,
+                                    tier_used: model_used,
+                                    elapsed_ms: task_started.elapsed().as_millis() as u64,
+                                });
+                            }
+                            res = self.backend.capture_screen(
+                                cfg.llm.screenshot_max_dim,
+                                cfg.llm.screenshot_jpeg_quality,
+                                None,
+                            ) => res
+                        };
+                        if let Ok(fresh_frame) = fresh_res {
+                            let fresh_mon = if fresh_frame.monitor_bounds.width > 0
+                                && fresh_frame.monitor_bounds.height > 0
+                            {
+                                fresh_frame.monitor_bounds
+                            } else {
+                                self.backend.active_monitor().bounds
+                            };
+                            if uses_coords && fresh_mon != observed_monitor_bounds {
+                                for rem in &response.tool_calls[tc_idx..] {
+                                    session.push_tool_result(
+                                        &rem.id,
+                                        &rem.name,
+                                        json!({
+                                            "ok": false,
+                                            "skipped": true,
+                                            "message": "Skipped: foreground window moved to a different monitor; inspect the updated screen before using coordinates."
+                                        })
+                                        .to_string(),
+                                    );
+                                }
+                                need_refresh_screen = true;
+                                break;
+                            }
+                            safety_frame = Some(fresh_frame);
+                            last_active_window = self.backend.active_window();
                         }
                     }
                     let shot_b64 = safety_frame.as_ref().map(ScreenFrame::to_base64);
@@ -2029,6 +2102,7 @@ impl AgentEngine {
 
                 settle_prev_frame = snap.frame.clone();
                 safety_frame = snap.frame.clone();
+                observed_monitor_bounds = snap.monitor.bounds;
                 last_ui_elements = snap.ui_elements.clone();
                 last_active_window = snap.active_window.clone();
                 // Preserve any explicit `read_screen` crops from this batch before the automatic refresh.
