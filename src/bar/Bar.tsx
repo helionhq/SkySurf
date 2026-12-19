@@ -1,26 +1,32 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { getCurrentWindow, LogicalSize } from "@tauri-apps/api/window";
+// The floating HUD: a faithful port of the original Skysurf frosted-glass capsule.
+// One 46px single-row pill: status on the left (shimmering while live), mic + stop/close on the right.
+import { useEffect, useRef, useState } from "react";
 import { api, subscribe } from "../shared/api";
-import { Icon, Logo } from "../shared/icons";
 import type { AgentEvent, VoiceState } from "../shared/types";
-
-const WIDTH = 460;
-const MARGIN = 10; // transparent room around the pill for its shadow
-const RESULT_MS = 9000;
 
 type Phase =
   | { kind: "idle" }
-  | { kind: "running"; runId: number; label: string }
-  | { kind: "result"; status: string; summary: string };
+  | { kind: "busy"; runId: number; label: string }
+  | { kind: "done"; text: string }
+  | { kind: "error"; text: string };
+
+/** Appends "..." unless the status already ends with "." or "…" (as the original HUD did). */
+function withDots(s: string) {
+  const t = s.trim();
+  return t.endsWith(".") || t.endsWith("…") ? t : `${t}...`;
+}
+
+function toastMs(text: string) {
+  return Math.min(12000, Math.max(4200, text.length * 60));
+}
 
 export function Bar() {
   const [phase, setPhase] = useState<Phase>({ kind: "idle" });
   const [voice, setVoice] = useState<VoiceState>("off");
-  const [voiceMsg, setVoiceMsg] = useState<string | null>(null);
   const [muted, setMuted] = useState(false);
-  const [level, setLevel] = useState(0);
-  const shellRef = useRef<HTMLDivElement>(null);
-  const resultTimer = useRef<number | undefined>(undefined);
+  const [levels, setLevels] = useState<number[]>([0, 0, 0]);
+  const [enterKey, setEnterKey] = useState(0);
+  const toast = useRef<number | undefined>(undefined);
 
   useEffect(() => {
     api
@@ -33,29 +39,22 @@ export function Bar() {
 
     const onAgent = (e: AgentEvent) => {
       if (e.type === "finished") {
-        window.clearTimeout(resultTimer.current);
-        if (e.status === "ignored") {
-          setPhase({ kind: "idle" });
-          return;
-        }
-        setPhase({ kind: "result", status: e.status, summary: e.summary });
-        resultTimer.current = window.setTimeout(() => setPhase({ kind: "idle" }), RESULT_MS);
+        window.clearTimeout(toast.current);
+        if (e.status === "ignored") return setPhase({ kind: "idle" });
+        const text = e.summary.trim() || (e.status === "stopped" ? "Stopped." : "Done.");
+        setPhase(e.status === "error" ? { kind: "error", text } : { kind: "done", text });
+        toast.current = window.setTimeout(() => setPhase({ kind: "idle" }), toastMs(text));
         return;
       }
       setPhase((p) => {
-        switch (e.type) {
-          case "started":
-            window.clearTimeout(resultTimer.current);
-            return { kind: "running", runId: e.run_id, label: "Looking at the screen" };
-          case "thinking":
-            if (p.kind !== "running" || p.runId !== e.run_id) return p;
-            return { ...p, label: e.step <= 1 ? "Looking at the screen" : "Thinking" };
-          case "action":
-            if (p.kind !== "running" || p.runId !== e.run_id) return p;
-            return { ...p, label: e.label };
-          default:
-            return p;
+        if (e.type === "started") {
+          window.clearTimeout(toast.current);
+          return { kind: "busy", runId: e.run_id, label: "Looking at the screen" };
         }
+        if (p.kind !== "busy" || p.runId !== e.run_id) return p;
+        if (e.type === "thinking") return { ...p, label: e.step <= 1 ? "Looking at the screen" : "Thinking" };
+        if (e.type === "action") return { ...p, label: e.label };
+        return p;
       });
     };
 
@@ -64,111 +63,110 @@ export function Bar() {
       voice: (e) => {
         if (e.type === "state") {
           setVoice(e.state);
-          setVoiceMsg(e.message ?? null);
           if (e.state === "muted") setMuted(true);
           if (e.state === "listening") setMuted(false);
         } else if (e.type === "level") {
-          setLevel(e.rms);
+          setLevels((l) => [...l.slice(-5), Math.min(1, e.rms * 8)]);
         }
       },
       session: (e) => {
-        if (e.open) setPhase((p) => (p.kind === "running" ? p : { kind: "idle" }));
+        if (!e.open) return;
+        setEnterKey((k) => k + 1);
+        setPhase((p) => (p.kind === "busy" ? p : { kind: "idle" }));
       },
     });
   }, []);
 
-  // Keep the native window exactly the size of the pill so nothing invisible blocks clicks.
-  useLayoutEffect(() => {
-    const el = shellRef.current;
-    if (!el) return;
-    const win = getCurrentWindow();
-    let last = 0;
-    const ro = new ResizeObserver(() => {
-      const h = Math.ceil(el.getBoundingClientRect().height) + MARGIN * 2;
-      if (h !== last) {
-        last = h;
-        win.setSize(new LogicalSize(WIDTH, h)).catch(() => {});
-      }
-    });
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, []);
+  const busy = phase.kind === "busy";
+  const listening = voice === "listening" && !muted;
+  const recent = levels.slice(-3);
+  const energy = recent.reduce((a, b) => a + b, 0) / recent.length;
 
-  const toggleMute = () => {
-    if (voice === "off" || voice === "error") {
-      api.openMain("voice");
-      return;
-    }
+  let field: { text: string; shimmer: boolean; alpha: number };
+  if (phase.kind === "busy") field = { text: withDots(phase.label), shimmer: true, alpha: 1 };
+  else if (phase.kind === "done" || phase.kind === "error") field = { text: phase.text, shimmer: false, alpha: 0.85 };
+  else if (voice === "connecting") field = { text: "Connecting...", shimmer: true, alpha: 1 };
+  else if (voice === "error") field = { text: "Voice unavailable · open settings", shimmer: false, alpha: 0.55 };
+  else if (voice === "off") field = { text: "Voice is off · open settings", shimmer: false, alpha: 0.45 };
+  else if (muted) field = { text: "Mic muted", shimmer: false, alpha: 0.45 };
+  else field = { text: "Listening...", shimmer: true, alpha: 1 };
+
+  const needsSetup = !busy && phase.kind === "idle" && (voice === "off" || voice === "error");
+
+  const toggleMic = () => {
+    if (voice === "off" || voice === "error") return void api.openMain("voice");
     const next = !muted;
     setMuted(next);
     api.setMuted(next);
   };
 
-  const running = phase.kind === "running";
-  const live = voice === "listening" && !muted;
-
-  let status: { text: string; tone: "shimmer" | "calm" | "dim" | "warn"; key: string };
-  if (phase.kind === "running") status = { text: phase.label, tone: "shimmer", key: `r-${phase.label}` };
-  else if (voice === "connecting") status = { text: "Connecting", tone: "shimmer", key: "connecting" };
-  else if (voice === "error") status = { text: shortVoiceError(voiceMsg), tone: "warn", key: "verr" };
-  else if (voice === "off") status = { text: "Voice is off", tone: "dim", key: "off" };
-  else if (muted) status = { text: "Muted", tone: "dim", key: "muted" };
-  else status = { text: "Listening", tone: "calm", key: "listening" };
-
   return (
-    <div className="bar-frame" style={{ padding: MARGIN }}>
-      <div className={`pill ${running ? "is-running" : ""}`} ref={shellRef}>
-        <div className="pill-row" data-tauri-drag-region>
-          <div className={`orb ${running ? "spin" : ""} ${live && !running ? "live" : ""}`} data-tauri-drag-region>
-            {live && !running && <span className="orb-level" style={{ transform: `scale(${1 + Math.min(level * 10, 0.55)})` }} />}
-            <Logo size={22} />
-          </div>
-
-          {phase.kind === "result" ? (
-            <div className={`result ${phase.status}`} data-tauri-drag-region>
-              {phase.summary || (phase.status === "stopped" ? "Stopped" : "Done")}
-            </div>
-          ) : (
-            <div
-              className={`status ${status.tone}`}
-              key={status.key}
-              data-tauri-drag-region
-              onClick={voice === "off" || voice === "error" ? () => api.openMain("voice") : undefined}
-              title={voice === "error" ? voiceMsg ?? undefined : undefined}
-            >
-              {status.text}
-            </div>
-          )}
-
-          <div className="pill-actions">
-            <button className={`pbtn mic ${muted ? "muted" : ""} ${voice}`} onClick={toggleMute} title={micTitle(voice, muted)}>
-              <Icon name={muted || voice === "off" || voice === "error" ? "micOff" : "mic"} size={16} />
-            </button>
-            {running ? (
-              <button className="pbtn stop" onClick={() => api.stop()} title="Stop (Esc)">
-                <Icon name="stop" size={12} />
-              </button>
-            ) : (
-              <button className="pbtn" onClick={() => api.closeSession()} title="End session">
-                <Icon name="x" size={16} />
-              </button>
+    <div className="hud" key={enterKey}>
+      <div className="glass" data-tauri-drag-region>
+        <div
+          className={`field ${field.shimmer ? "shimmer" : ""} ${needsSetup ? "link" : ""}`}
+          style={field.shimmer ? undefined : { color: `rgba(255,255,255,${field.alpha})` }}
+          title={phase.kind === "done" || phase.kind === "error" ? phase.text : undefined}
+          onClick={needsSetup ? () => api.openMain("voice") : undefined}
+          data-tauri-drag-region={needsSetup ? undefined : true}
+          key={field.text}
+        >
+          {field.text}
+        </div>
+        <div className="controls">
+          <button
+            className={`disc mic ${muted ? "muted" : listening ? "listening" : ""}`}
+            onClick={toggleMic}
+            title={muted ? "Unmute" : voice === "off" || voice === "error" ? "Set up voice" : "Mute"}
+          >
+            {listening && (
+              <span
+                className="ring"
+                style={{ transform: `scale(${(16 + 1.6 * energy) / 15})`, opacity: 0.35 + energy * 0.65 }}
+              />
             )}
-          </div>
+            {listening && energy > 0.15 ? <Equalizer levels={recent} /> : <MicIcon muted={muted || voice === "off" || voice === "error"} />}
+          </button>
+          {busy ? (
+            <button className="disc stop" onClick={() => api.stop()} title="Stop (Esc)">
+              <span className="square" />
+            </button>
+          ) : (
+            <button className="disc close" onClick={() => api.closeSession()} title="End session">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round">
+                <path d="M7 7l10 10M17 7 7 17" />
+              </svg>
+            </button>
+          )}
         </div>
       </div>
     </div>
   );
 }
 
-function micTitle(voice: VoiceState, muted: boolean) {
-  if (voice === "off") return "Voice is off. Click to set it up";
-  if (voice === "error") return "Voice problem. Click to open settings";
-  return muted ? "Unmute" : "Mute";
+function MicIcon({ muted }: { muted: boolean }) {
+  return (
+    <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
+      <rect x="9" y="3" width="6" height="11.5" rx="3" />
+      <path d="M5.5 11c0 8.2 13 8.2 13 0M12 17.6V21" />
+      {muted && (
+        <>
+          <path d="M5.5 5.5l13 13" stroke="rgb(28,29,34)" strokeWidth="3.6" />
+          <path d="M5.5 5.5l13 13" />
+        </>
+      )}
+    </svg>
+  );
 }
 
-function shortVoiceError(msg: string | null) {
-  if (!msg) return "Voice unavailable";
-  if (/key/i.test(msg)) return "Voice key rejected";
-  if (/microphone/i.test(msg)) return "Microphone unavailable";
-  return "Voice disconnected";
+function Equalizer({ levels }: { levels: number[] }) {
+  const [a = 0, b = 0, c = 0] = levels.slice(-3);
+  const bars = [b * 0.72, a, c * 0.72]; // tallest in the middle
+  return (
+    <span className="eq">
+      {bars.map((v, i) => (
+        <span key={i} style={{ height: `${4 + 9 * Math.max(0, Math.min(1, v))}px` }} />
+      ))}
+    </span>
+  );
 }

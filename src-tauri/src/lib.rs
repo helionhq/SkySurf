@@ -149,6 +149,9 @@ fn cursor_point(app: &AppHandle) -> (i32, i32) {
         .unwrap_or((0, 0))
 }
 
+/// Logical width of the bar window (matches `tauri.conf.json` and `src/bar/Bar.tsx`).
+const BAR_WIDTH: f64 = 464.0;
+
 fn position_bar(app: &AppHandle, b: &WebviewWindow, point: (i32, i32)) {
     let monitor = app
         .monitor_from_point(point.0 as f64, point.1 as f64)
@@ -157,9 +160,11 @@ fn position_bar(app: &AppHandle, b: &WebviewWindow, point: (i32, i32)) {
         .or_else(|| app.primary_monitor().ok().flatten());
     if let Some(m) = monitor {
         let area = m.work_area();
-        let size = b.outer_size().unwrap_or(tauri::PhysicalSize::new(680, 72));
-        let x = area.position.x + (area.size.width as i32 - size.width as i32) / 2;
-        let y = area.position.y + (area.size.height as f64 * 0.06) as i32;
+        // A hidden window can report a zero size, so centre using the bar's fixed logical width.
+        let width = (BAR_WIDTH * m.scale_factor()).round() as i32;
+        let x = area.position.x + (area.size.width as i32 - width) / 2;
+        // Pill sits 14px below the top of the work area (the window has a 2px bleed margin).
+        let y = area.position.y + (12.0 * m.scale_factor()).round() as i32;
         let _ = b.set_position(PhysicalPosition::new(x, y));
     }
 }
@@ -228,7 +233,13 @@ fn register_hotkey(app: &AppHandle, hotkey: &str) -> Result<(), String> {
     let gs = app.global_shortcut();
     let _ = gs.unregister_all();
     let result = gs.register(hotkey).map_err(|e| {
-        format!("Couldn't register {hotkey} ({e}). Another app (or the old Skysurf) may be using it; pick a different shortcut in Settings.")
+        tracing::warn!("hotkey {hotkey} failed: {e}");
+        let msg = e.to_string();
+        if msg.contains("already registered") || msg.contains("AlreadyRegistered") {
+            format!("{hotkey} is already used by another app. Pick a different shortcut.")
+        } else {
+            format!("{hotkey} couldn't be set up. Try a different shortcut.")
+        }
     });
     *state(app).hotkey_error.lock() = result.as_ref().err().cloned();
     result

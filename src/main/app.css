@@ -322,6 +322,7 @@ kbd {
   grid-template-columns: repeat(3, 1fr);
   gap: 12px;
   margin: 22px 0 30px;
+  align-items: start;
 }
 
 .status-card {

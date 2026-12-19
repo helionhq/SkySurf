@@ -182,7 +182,7 @@ impl Engine {
             *c = None;
         } else {
             let convo = self.convo.clone();
-            tokio::spawn(async move {
+            tauri::async_runtime::spawn(async move {
                 *convo.lock().await = None;
             });
         }
@@ -234,7 +234,7 @@ impl Engine {
         });
         let this = self.clone();
         let source = source.to_string();
-        tokio::spawn(async move {
+        tauri::async_runtime::spawn(async move {
             let started = Instant::now();
             let started_at = chrono::Utc::now().timestamp_millis();
             let settings = this.store.get();

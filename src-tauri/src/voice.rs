@@ -86,7 +86,7 @@ impl Voice {
             })
             .ok();
 
-        tokio::spawn(async move {
+        tauri::async_runtime::spawn(async move {
             run_streaming(
                 api_key,
                 keyterms,
