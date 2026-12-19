@@ -24,7 +24,7 @@ use skysurf_agent::AgentEngine;
 use skysurf_ai::{AssemblyAiClient, ExperientialClient, SubqClient};
 use skysurf_core::{
     constant_time_eq, generate_bearer_token, is_masked_placeholder, mask_secret, now_epoch_ms,
-    sanitize_keyterms, sha256_hex, AgentMode, Config, PairedDevice,
+    sanitize_keyterms, sha256_hex, AgentMode, Config, PairedDevice, SaveOutcome,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -43,6 +43,9 @@ const MAX_BODY_BYTES: usize = 512 * 1024;
 const PAIR_CODE_TTL_MS: u64 = 5 * 60 * 1000;
 const SSE_TOKEN_TTL_MS: u64 = 120 * 1000;
 const MAX_SSE_TOKENS: usize = 64;
+/// Lifetime of a single-use App UI bootstrap code carried in the navigation URL.
+const APP_BOOTSTRAP_TTL_MS: u64 = 60 * 1000;
+const MAX_APP_BOOTSTRAP_CODES: usize = 8;
 const MAX_PAIR_FAILURES: u32 = 5;
 const MAX_HISTORY_ITEMS: usize = 30;
 
@@ -107,6 +110,10 @@ pub struct ControlState {
     /// Short-lived stream-only tokens scoped strictly to `GET /api/v1/events` so full-authority
     /// bearer tokens never appear in EventSource URLs.
     sse_tokens: Mutex<HashMap<String, SseTokenRecord>>,
+    /// Single-use, short-lived codes (SHA-256 hash -> expiry) placed in the App UI navigation URL
+    /// instead of the full local administrator bearer; exchanged once via
+    /// `POST /api/v1/session/bootstrap`.
+    app_bootstrap_codes: Mutex<HashMap<String, u64>>,
     device_last_seen: Mutex<HashMap<String, u64>>,
     bind_addr: Mutex<SocketAddr>,
     running_listener: Mutex<Option<RunningListenerState>>,
@@ -134,6 +141,7 @@ impl ControlState {
             pending_pair: Mutex::new(None),
             pending_disk_revocations: Mutex::new(HashSet::new()),
             sse_tokens: Mutex::new(HashMap::new()),
+            app_bootstrap_codes: Mutex::new(HashMap::new()),
             device_last_seen: Mutex::new(HashMap::new()),
             bind_addr: Mutex::new(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)),
             running_listener: Mutex::new(None),
@@ -175,9 +183,37 @@ impl ControlState {
         *self.bind_addr.lock()
     }
 
+    /// Returns a loopback App UI URL carrying a fresh single-use bootstrap code (never the
+    /// administrator bearer itself), so a retained copy of the URL grants nothing once used or
+    /// expired.
     pub fn local_app_url(&self) -> String {
         let port = self.bound_addr().port();
-        format!("http://127.0.0.1:{port}/?token={}", self.local_token)
+        let code = generate_bearer_token("skboot_");
+        let now = now_epoch_ms();
+        {
+            let mut codes = self.app_bootstrap_codes.lock();
+            codes.retain(|_, exp| now <= *exp);
+            while codes.len() >= MAX_APP_BOOTSTRAP_CODES {
+                let Some(oldest) = codes
+                    .iter()
+                    .min_by_key(|(_, exp)| **exp)
+                    .map(|(k, _)| k.clone())
+                else {
+                    break;
+                };
+                codes.remove(&oldest);
+            }
+            codes.insert(sha256_hex(&code), now + APP_BOOTSTRAP_TTL_MS);
+        }
+        format!("http://127.0.0.1:{port}/?bootstrap={code}")
+    }
+
+    /// Consumes a bootstrap code (single use), returning true if it was valid and unexpired.
+    fn consume_app_bootstrap_code(&self, code: &str) -> bool {
+        let now = now_epoch_ms();
+        let mut codes = self.app_bootstrap_codes.lock();
+        codes.retain(|_, exp| now <= *exp);
+        codes.remove(&sha256_hex(code)).is_some()
     }
 }
 
@@ -445,6 +481,24 @@ async fn handle_connection(
         .await;
     }
 
+    // App UI bootstrap: exchange the single-use code from the navigation URL for the local
+    // administrator session bearer (loopback only; the whole listener already is).
+    if req.method == "POST" && req.path == "/api/v1/session/bootstrap" {
+        let code = serde_json::from_slice::<Value>(&req.body)
+            .ok()
+            .and_then(|v| v.get("code").and_then(Value::as_str).map(str::to_string))
+            .unwrap_or_default();
+        if !peer.ip().is_loopback() || code.is_empty() || !state.consume_app_bootstrap_code(&code) {
+            return write_json(
+                &mut stream,
+                401,
+                &json!({"error": "Invalid or expired bootstrap code. Reopen the Skysurf App from the tray."}),
+            )
+            .await;
+        }
+        return write_json(&mut stream, 200, &json!({"token": state.local_token})).await;
+    }
+
     // Pairing code exchange endpoint (rate-limited single-use 6-digit code)
     if req.method == "POST" && req.path == "/api/v1/pair/exchange" {
         return handle_pair_exchange(&mut stream, &req, &state).await;
@@ -454,9 +508,14 @@ async fn handle_connection(
     // short-lived stream-only token minted via `POST /api/v1/events/token` (never a full-authority
     // bearer credential in the query string).
     if req.method == "GET" && req.path == "/api/v1/events" {
-        let principal = authenticate(&req, peer, &state)
-            .or_else(|| authenticate_sse_query_token(&req, peer, &state));
-        let Some(principal) = principal else {
+        // Header-authenticated streams live until disconnect/revocation; URL-token streams are
+        // additionally closed when their stream token expires (clients re-mint and reconnect).
+        let auth = authenticate(&req, peer, &state)
+            .map(|p| (p, None))
+            .or_else(|| {
+                authenticate_sse_query_token(&req, peer, &state).map(|(p, exp)| (p, Some(exp)))
+            });
+        let Some((principal, deadline_ms)) = auth else {
             return write_json(
                 &mut stream,
                 401,
@@ -464,7 +523,7 @@ async fn handle_connection(
             )
             .await;
         };
-        return handle_sse(&mut stream, &state, &principal).await;
+        return handle_sse(&mut stream, &state, &principal, deadline_ms).await;
     }
 
     // Authenticate every other /api/v1/* endpoint strictly via Authorization: Bearer header.
@@ -611,18 +670,22 @@ fn authenticate(
     None
 }
 
+/// Authenticates a stream-only `?token=`, returning the principal and the token's expiry
+/// (epoch ms), which also bounds how long the resulting stream may stay open.
 fn authenticate_sse_query_token(
     req: &HttpRequest,
     peer: SocketAddr,
     state: &ControlState,
-) -> Option<AuthPrincipal> {
+) -> Option<(AuthPrincipal, u64)> {
     let token = req.query_param("token")?;
     let now = now_epoch_ms();
     let hashed = sha256_hex(token);
-    let principal = {
+    let (principal, expires_at_ms) = {
         let mut tokens = state.sse_tokens.lock();
         tokens.retain(|_, rec| now <= rec.expires_at_ms);
-        tokens.get(&hashed).map(|rec| rec.principal.clone())?
+        tokens
+            .get(&hashed)
+            .map(|rec| (rec.principal.clone(), rec.expires_at_ms))?
     };
     if principal == AuthPrincipal::LocalAdmin && !peer.ip().is_loopback() {
         return None;
@@ -630,7 +693,7 @@ fn authenticate_sse_query_token(
     if !is_principal_authorized(&principal, state) {
         return None;
     }
-    Some(principal)
+    Some((principal, expires_at_ms))
 }
 
 async fn handle_mint_sse_token(
@@ -645,25 +708,40 @@ async fn handle_mint_sse_token(
     let hashed = sha256_hex(&raw_token);
     let now = now_epoch_ms();
     let expires_at_ms = now + SSE_TOKEN_TTL_MS;
-    {
+    // Never evict an already-issued, still-valid token to make room: once expired records are
+    // pruned, a full store rejects new mints until capacity frees up.
+    let full_retry_after_ms: Option<u64> = {
         let mut tokens = state.sse_tokens.lock();
         tokens.retain(|_, rec| now <= rec.expires_at_ms);
         if tokens.len() >= MAX_SSE_TOKENS {
-            if let Some(oldest_key) = tokens
-                .iter()
-                .min_by_key(|(_, rec)| rec.expires_at_ms)
-                .map(|(k, _)| k.clone())
-            {
-                tokens.remove(&oldest_key);
-            }
+            Some(
+                tokens
+                    .values()
+                    .map(|rec| rec.expires_at_ms.saturating_sub(now))
+                    .min()
+                    .unwrap_or(SSE_TOKEN_TTL_MS),
+            )
+        } else {
+            tokens.insert(
+                hashed,
+                SseTokenRecord {
+                    principal: principal.clone(),
+                    expires_at_ms,
+                },
+            );
+            None
         }
-        tokens.insert(
-            hashed,
-            SseTokenRecord {
-                principal: principal.clone(),
-                expires_at_ms,
-            },
-        );
+    };
+    if let Some(retry_after_ms) = full_retry_after_ms {
+        return write_json(
+            stream,
+            429,
+            &json!({
+                "error": "Too many active event-stream tokens; retry shortly.",
+                "retry_after_ms": retry_after_ms,
+            }),
+        )
+        .await;
     }
     write_json(
         stream,
@@ -798,7 +876,21 @@ async fn handle_put_config(
     req: &HttpRequest,
     state: &ControlState,
 ) -> Result<()> {
-    let mut incoming: Config = match serde_json::from_slice(&req.body) {
+    let body: Value = match serde_json::from_slice(&req.body) {
+        Ok(v) => v,
+        Err(e) => {
+            return write_json(
+                stream,
+                400,
+                &json!({"error": format!("Invalid config JSON: {e}")}),
+            )
+            .await;
+        }
+    };
+    // Explicit mode-selection intent: when true, the submitted `general.mode` is applied to the
+    // live engine even if it equals the persisted default; otherwise the live mode is preserved.
+    let mode_selected_field = body.get("mode_selected").and_then(Value::as_bool);
+    let mut incoming: Config = match serde_json::from_value(body) {
         Ok(c) => c,
         Err(e) => {
             return write_json(
@@ -916,12 +1008,7 @@ async fn handle_put_config(
         )
         .await;
     }
-    let live_mode = state.engine.config_snapshot().general.mode;
-    let mode_edited = incoming.general.mode != current.general.mode;
-    let mut runtime_cfg = incoming.with_env_overrides();
-    if !mode_edited {
-        runtime_cfg.general.mode = live_mode;
-    }
+    let runtime_cfg = incoming.with_env_overrides();
     let runtime_report = runtime_cfg.validate(state.cfg_path.clone());
     if !runtime_report.errors.is_empty() {
         return write_json(
@@ -932,7 +1019,9 @@ async fn handle_put_config(
         .await;
     }
 
-    if let Err(e) = incoming.save(&state.cfg_path) {
+    let save_res = incoming.save(&state.cfg_path);
+    let save_warning = save_outcome_warning(&save_res);
+    if let Err(e) = save_res {
         return write_json(
             stream,
             500,
@@ -943,8 +1032,17 @@ async fn handle_put_config(
 
     state.pending_disk_revocations.lock().clear();
     state.set_persisted_config(incoming.clone());
-    state.engine.update_config(runtime_cfg.clone());
-    state.hooks.on_config_saved(&runtime_cfg);
+    // Clients that predate `mode_selected` fall back to "mode differs from persisted default".
+    let mode_selected =
+        mode_selected_field.unwrap_or(incoming.general.mode != current.general.mode);
+    if mode_selected {
+        state.engine.update_config(runtime_cfg);
+    } else {
+        // Preserve the live mode atomically inside the engine's revision swap.
+        state.engine.update_config_preserving_mode(runtime_cfg);
+    }
+    let applied_cfg = state.engine.config_snapshot();
+    state.hooks.on_config_saved(&applied_cfg);
     let last_seen = state.device_last_seen.lock().clone();
 
     write_json(
@@ -953,7 +1051,7 @@ async fn handle_put_config(
         &json!({
             "ok": true,
             "restart_required": restart_required,
-            "warnings": runtime_report.warnings,
+            "warnings": runtime_report.warnings.iter().cloned().chain(save_warning).collect::<Vec<_>>(),
             "config": masked_config_json(&incoming, &last_seen),
         }),
     )
@@ -1265,7 +1363,9 @@ async fn handle_pair_exchange(
     });
 
     // Persist BEFORE consuming the pairing code, publishing the device, or returning the token.
-    if let Err(e) = persisted.save(&state.cfg_path) {
+    let save_res = persisted.save(&state.cfg_path);
+    let save_warning = save_outcome_warning(&save_res);
+    if let Err(e) = save_res {
         return write_json(
             stream,
             500,
@@ -1284,11 +1384,12 @@ async fn handle_pair_exchange(
     }
     state.pending_disk_revocations.lock().clear();
     state.set_persisted_config(persisted.clone());
-    let live_mode = state.engine.config_snapshot().general.mode;
-    let mut runtime_cfg = persisted.with_env_overrides();
-    runtime_cfg.general.mode = live_mode;
-    state.engine.update_config(runtime_cfg.clone());
-    state.hooks.on_config_saved(&runtime_cfg);
+    // Preserve the live mode atomically inside the engine's revision swap.
+    state
+        .engine
+        .update_config_preserving_mode(persisted.with_env_overrides());
+    let applied_cfg = state.engine.config_snapshot();
+    state.hooks.on_config_saved(&applied_cfg);
 
     write_json(
         stream,
@@ -1299,6 +1400,7 @@ async fn handle_pair_exchange(
             "token": raw_token,
             "host_device_id": persisted.remote.device_id,
             "host_device_name": persisted.remote.device_name,
+            "warning": save_warning,
         }),
     )
     .await
@@ -1326,17 +1428,19 @@ async fn handle_revoke_device(
 
     // Revoke in-memory immediately (linearized with command admission via `revoke_device`),
     // cancel any queued/active runs submitted by this device, and close any open SSE streams.
-    // Preserve the current live runtime mode (e.g. CLI `--guide` override).
-    let live_mode = state.engine.config_snapshot().general.mode;
-    let mut runtime_cfg = persisted.with_env_overrides();
-    runtime_cfg.general.mode = live_mode;
+    // `revoke_device` preserves the current live runtime mode (e.g. CLI `--guide` override)
+    // atomically inside the engine's revision swap.
     if removed_live {
         state.set_persisted_config(persisted.clone());
-        let _ = state.engine.revoke_device(device_id, runtime_cfg.clone());
+        let _ = state
+            .engine
+            .revoke_device(device_id, persisted.with_env_overrides());
         state.revocation_notify.notify_waiters();
     }
 
-    if let Err(e) = persisted.save(&state.cfg_path) {
+    let save_res = persisted.save(&state.cfg_path);
+    let save_warning = save_outcome_warning(&save_res);
+    if let Err(e) = save_res {
         state
             .pending_disk_revocations
             .lock()
@@ -1367,11 +1471,12 @@ async fn handle_revoke_device(
     }
 
     state.pending_disk_revocations.lock().clear();
-    state.hooks.on_config_saved(&runtime_cfg);
+    let applied_cfg = state.engine.config_snapshot();
+    state.hooks.on_config_saved(&applied_cfg);
     write_json(
         stream,
         200,
-        &json!({"ok": true, "revoked": device_id, "persisted": true}),
+        &json!({"ok": true, "revoked": device_id, "persisted": true, "warning": save_warning}),
     )
     .await
 }
@@ -1405,7 +1510,9 @@ async fn handle_toggle_startup(
     }
     let mut persisted = state.persisted_config_snapshot();
     persisted.general.start_on_login = body.enabled;
-    if let Err(save_err) = persisted.save(&state.cfg_path) {
+    let save_res = persisted.save(&state.cfg_path);
+    let save_warning = save_outcome_warning(&save_res);
+    if let Err(save_err) = save_res {
         // Restore previous Windows startup entry so registry and config.toml stay consistent.
         match state.hooks.set_startup_enabled(prev_enabled) {
             Ok(()) => {
@@ -1436,11 +1543,15 @@ async fn handle_toggle_startup(
     }
     state.pending_disk_revocations.lock().clear();
     state.set_persisted_config(persisted.clone());
-    let live_mode = state.engine.config_snapshot().general.mode;
-    let mut runtime_cfg = persisted.with_env_overrides();
-    runtime_cfg.general.mode = live_mode;
-    state.engine.update_config(runtime_cfg);
-    write_json(stream, 200, &json!({"ok": true, "enabled": body.enabled})).await
+    state
+        .engine
+        .update_config_preserving_mode(persisted.with_env_overrides());
+    write_json(
+        stream,
+        200,
+        &json!({"ok": true, "enabled": body.enabled, "warning": save_warning}),
+    )
+    .await
 }
 
 async fn write_sse_interruptible(
@@ -1481,6 +1592,7 @@ async fn handle_sse(
     stream: &mut TcpStream,
     state: &ControlState,
     principal: &AuthPrincipal,
+    deadline_ms: Option<u64>,
 ) -> Result<()> {
     if !is_principal_authorized(principal, state) {
         return write_json(stream, 401, &json!({"error": "Device access revoked"})).await;
@@ -1491,9 +1603,21 @@ async fn handle_sse(
     }
     let mut last_payload = String::new();
     let mut ticker = tokio::time::interval(Duration::from_millis(450));
+    // URL-token streams end when the token expires, independent of how long the client stays
+    // connected; header-authenticated streams have no deadline.
+    let expiry = async {
+        match deadline_ms {
+            Some(dl) => {
+                tokio::time::sleep(Duration::from_millis(dl.saturating_sub(now_epoch_ms()))).await
+            }
+            None => std::future::pending::<()>().await,
+        }
+    };
+    tokio::pin!(expiry);
     loop {
         tokio::select! {
             _ = state.shutdown.notified() => break,
+            _ = &mut expiry => break,
             _ = state.revocation_notify.notified() => {
                 if !is_principal_authorized(principal, state) {
                     break;
@@ -1559,6 +1683,14 @@ async fn write_html(stream: &mut TcpStream, status: u16, html: &str) -> Result<(
     Ok(())
 }
 
+/// Extracts (and logs) the follow-up warning from a successful save that still needs revocation
+/// journal recovery.
+fn save_outcome_warning(res: &Result<SaveOutcome>) -> Option<String> {
+    let msg = res.as_ref().ok()?.warning()?.to_string();
+    tracing::warn!(warning = %msg, "Config saved but revocation journal needs recovery");
+    Some(msg)
+}
+
 fn status_reason(code: u16) -> &'static str {
     match code {
         200 => "OK",
@@ -1566,6 +1698,7 @@ fn status_reason(code: u16) -> &'static str {
         401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
+        429 => "Too Many Requests",
         500 => "Internal Server Error",
         _ => "Error",
     }

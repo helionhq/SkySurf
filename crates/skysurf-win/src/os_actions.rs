@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use windows::core::Interface as _;
 use windows::core::{w, PWSTR};
 use windows::Win32::Foundation::{
     CloseHandle, GlobalFree, SetHandleInformation, BOOL, HANDLE, HANDLE_FLAGS, HANDLE_FLAG_INHERIT,
@@ -19,7 +20,8 @@ use windows::Win32::Foundation::{
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::Security::SECURITY_ATTRIBUTES;
 use windows::Win32::System::Com::{
-    CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+    CoCreateInstance, CoInitializeEx, CoUninitialize, IPersistFile, CLSCTX_INPROC_SERVER,
+    COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, STGM_READ,
 };
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
@@ -41,7 +43,7 @@ use windows::Win32::System::Threading::{
     CREATE_NO_WINDOW, CREATE_SUSPENDED, PROCESS_INFORMATION, PROCESS_NAME_WIN32,
     PROCESS_QUERY_LIMITED_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOW,
 };
-use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::Shell::{IShellLinkW, ShellExecuteW, ShellLink, SLGP_RAWPATH};
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, EnumWindows, GetForegroundWindow, GetWindow, GetWindowLongPtrW,
     GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
@@ -418,20 +420,113 @@ fn find_shortcut(query: &str, min_score: i32) -> Option<(PathBuf, String)> {
         .map(|(_, stem, path)| (path, stem))
 }
 
-/// Launches an application by friendly name, Start-menu shortcut, executable name or path.
-pub fn open_app(name_or_path: &str, args: &[String]) -> Result<String> {
-    let name = name_or_path.trim().trim_matches('"');
-    if name.is_empty() {
-        bail!("open_app: empty application name");
+/// Reads the target executable/path of a `.lnk` shell link (environment variables expanded).
+/// Returns `None` for advertised (MSI) or otherwise unresolvable links.
+fn lnk_target(path: &Path) -> Option<String> {
+    let _com = ComScope::sta();
+    unsafe {
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+        let persist: IPersistFile = link.cast().ok()?;
+        let wpath = wide(&path.to_string_lossy());
+        persist.Load(wpath.pcwstr(), STGM_READ).ok()?;
+        let mut buf = vec![0u16; 1024];
+        link.GetPath(&mut buf, std::ptr::null_mut(), SLGP_RAWPATH.0 as u32)
+            .ok()?;
+        let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        let raw = from_wide(&buf[..n]);
+        let raw = raw.trim();
+        if raw.is_empty() {
+            return None;
+        }
+        Some(expand_env_vars(raw))
     }
-    let params = join_args(args);
-    let params = Some(params.as_str());
+}
 
+/// Expands `%VAR%` references using the current process environment (unknown vars kept as-is).
+fn expand_env_vars(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(start) = rest.find('%') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        match after.find('%') {
+            Some(end) => {
+                let var = &after[..end];
+                match std::env::var(var) {
+                    Ok(val) if !var.is_empty() => out.push_str(&val),
+                    _ => {
+                        out.push('%');
+                        out.push_str(var);
+                        out.push('%');
+                    }
+                }
+                rest = &after[end + 1..];
+            }
+            None => {
+                out.push_str(&rest[start..]);
+                rest = "";
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Reads the `URL=` of an Internet Shortcut (`.url`) file; `file:` URLs map to local paths.
+fn url_shortcut_target(path: &Path) -> Option<String> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let url = raw
+        .lines()
+        .map(str::trim)
+        .find_map(|l| l.strip_prefix("URL=").or_else(|| l.strip_prefix("url=")))?
+        .trim()
+        .to_string();
+    if url.len() >= 5 && url[..5].eq_ignore_ascii_case("file:") {
+        return Some(url[5..].trim_start_matches('/').replace('/', "\\"));
+    }
+    (!url.is_empty()).then_some(url)
+}
+
+/// What a ShellExecute of `file` actually runs: shortcuts are resolved to their targets.
+/// `None` means the target cannot be determined (fail closed for policy checks).
+fn effective_launch_target(file: &str) -> Option<String> {
+    let lower = file.to_ascii_lowercase();
+    if lower.ends_with(".lnk") {
+        lnk_target(Path::new(file))
+    } else if lower.ends_with(".url") {
+        url_shortcut_target(Path::new(file))
+    } else if lower.ends_with(".appref-ms") {
+        None
+    } else {
+        Some(file.to_string())
+    }
+}
+
+/// One concrete ShellExecute attempt `open_app` may make, in order.
+struct LaunchCandidate {
+    /// File/name handed to ShellExecute.
+    file: String,
+    /// Resolved target that would actually run (`None` = unresolvable).
+    effective: Option<String>,
+    success_msg: String,
+    /// Explicit paths and the Start-menu scan report their own error instead of falling through.
+    stop_on_error: Option<String>,
+}
+
+/// Mirrors the resolution order of [`open_app`]: explicit path, alias table (shortcuts then
+/// targets), Start-menu shortcut scan, then raw ShellExecute names.
+fn launch_candidates(name: &str) -> Vec<LaunchCandidate> {
+    let mut out = Vec::new();
     // 1. Explicit path.
     let as_path = Path::new(name);
     if (name.contains('\\') || name.contains('/')) && as_path.exists() {
-        shell_execute(name, params)?;
-        return Ok(format!("Launched {name}"));
+        out.push(LaunchCandidate {
+            file: name.to_string(),
+            effective: effective_launch_target(name),
+            success_msg: format!("Launched {name}"),
+            stop_on_error: Some(format!("failed to launch {name}")),
+        });
+        return out;
     }
 
     let lower = name.to_lowercase();
@@ -441,40 +536,103 @@ pub fn open_app(name_or_path: &str, args: &[String]) -> Result<String> {
     if let Some(alias) = ALIASES.iter().find(|a| a.names.contains(&lower.as_str())) {
         for sc in alias.shortcuts {
             if let Some((path, stem)) = find_shortcut(sc, 80) {
-                if shell_execute(&path.to_string_lossy(), params).is_ok() {
-                    return Ok(format!("Launched {stem} (Start menu shortcut)"));
-                }
+                let file = path.to_string_lossy().to_string();
+                out.push(LaunchCandidate {
+                    effective: effective_launch_target(&file),
+                    file,
+                    success_msg: format!("Launched {stem} (Start menu shortcut)"),
+                    stop_on_error: None,
+                });
             }
         }
-        let mut last_err = None;
         for target in alias.targets {
-            match shell_execute(target, params) {
-                Ok(()) => return Ok(format!("Launched {name} ({target})")),
-                Err(e) => last_err = Some(e),
-            }
-        }
-        if let Some(e) = last_err {
-            tracing::debug!("alias targets for '{name}' failed: {e}");
+            out.push(LaunchCandidate {
+                file: (*target).to_string(),
+                effective: effective_launch_target(target),
+                success_msg: format!("Launched {name} ({target})"),
+                stop_on_error: None,
+            });
         }
     }
 
     // 3. Start-menu shortcut scan.
     if let Some((path, stem)) = find_shortcut(&lower, 50) {
-        shell_execute(&path.to_string_lossy(), params)
-            .with_context(|| format!("failed to launch shortcut {}", path.display()))?;
-        return Ok(format!("Launched {stem} (Start menu shortcut)"));
+        let file = path.to_string_lossy().to_string();
+        out.push(LaunchCandidate {
+            effective: effective_launch_target(&file),
+            stop_on_error: Some(format!("failed to launch shortcut {}", path.display())),
+            file,
+            success_msg: format!("Launched {stem} (Start menu shortcut)"),
+        });
+        return out;
     }
 
     // 4. Raw ShellExecute (App Paths registry, PATH, registered protocols).
-    let candidates: Vec<String> = if name.contains('.') || name.contains(':') {
+    let raw: Vec<String> = if name.contains('.') || name.contains(':') {
         vec![name.to_string()]
     } else {
         vec![format!("{name}.exe"), name.to_string()]
     };
-    for c in &candidates {
-        if shell_execute(c, params).is_ok() {
-            return Ok(format!("Launched {c}"));
+    for c in raw {
+        out.push(LaunchCandidate {
+            effective: effective_launch_target(&c),
+            success_msg: format!("Launched {c}"),
+            file: c,
+            stop_on_error: None,
+        });
+    }
+    out
+}
+
+/// Every concrete target `open_app(name_or_path, ..)` may run, or `None` if any is unresolvable.
+pub fn resolve_launch_targets(name_or_path: &str) -> Option<Vec<String>> {
+    let name = name_or_path.trim().trim_matches('"');
+    if name.is_empty() {
+        return Some(Vec::new());
+    }
+    launch_candidates(name)
+        .into_iter()
+        .map(|c| c.effective)
+        .collect()
+}
+
+/// Launches an application by friendly name, Start-menu shortcut, executable name or path.
+/// When `deny_interpreters` is set (`safety.allow_shell_tool = false`), refuses any candidate
+/// whose RESOLVED target is a shell/script interpreter or cannot be resolved, instead of
+/// trusting the requested name.
+pub fn open_app(name_or_path: &str, args: &[String], deny_interpreters: bool) -> Result<String> {
+    let name = name_or_path.trim().trim_matches('"');
+    if name.is_empty() {
+        bail!("open_app: empty application name");
+    }
+    let params = join_args(args);
+    let params = Some(params.as_str());
+
+    let mut last_err = None;
+    for c in launch_candidates(name) {
+        if deny_interpreters {
+            match &c.effective {
+                None => bail!(
+                    "Refusing to launch '{}': its target could not be resolved while shell/interpreter launches are disabled",
+                    c.file
+                ),
+                Some(t) if skysurf_core::is_shell_interpreter_app(t) => bail!(
+                    "Refusing to launch '{}': it resolves to shell/interpreter '{t}', which is disabled (safety.allow_shell_tool = false)",
+                    c.file
+                ),
+                Some(_) => {}
+            }
         }
+        match shell_execute(&c.file, params) {
+            Ok(()) => return Ok(c.success_msg),
+            Err(e) => match c.stop_on_error {
+                Some(ctx) => return Err(e.context(ctx)),
+                None => last_err = Some(e),
+            },
+        }
+    }
+    if let Some(e) = last_err {
+        tracing::debug!("launch candidates for '{name}' failed: {e}");
     }
     bail!("Could not find an application named '{name}' (tried aliases, Start menu and PATH)")
 }

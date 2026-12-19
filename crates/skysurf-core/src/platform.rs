@@ -109,6 +109,15 @@ pub trait PlatformBackend: Send + Sync {
     /// Launches a Windows app or executable by friendly name or path.
     async fn open_app(&self, name_or_path: &str, args: &[String]) -> Result<String>;
 
+    /// Resolves every concrete target that `open_app(name_or_path, ..)` may launch (for example
+    /// the executable behind a Start-menu shortcut or friendly alias), without launching anything,
+    /// so shell/confirmation policy can be applied to what would actually run. Returns `None` when
+    /// a candidate target cannot be determined. The default treats the requested name as the
+    /// only target (no platform-side name resolution).
+    async fn resolve_app_targets(&self, name_or_path: &str) -> Option<Vec<String>> {
+        Some(vec![name_or_path.trim().to_string()])
+    }
+
     /// Opens a URL in the system default browser.
     async fn open_url(&self, url: &str) -> Result<()>;
 
@@ -184,6 +193,8 @@ pub struct RecordedCall {
 pub struct MockPlatformBackend {
     pub calls: Arc<Mutex<Vec<RecordedCall>>>,
     pub hud_history: Arc<Mutex<Vec<HudState>>>,
+    /// Highest non-zero `HudState::revision` accepted by `update_hud` (see its rule).
+    pub hud_max_revision: Arc<Mutex<u64>>,
     pub overlay: Arc<Mutex<OverlayState>>,
     pub clipboard: Arc<Mutex<String>>,
     pub mock_windows: Arc<Mutex<Vec<WindowInfo>>>,
@@ -416,12 +427,15 @@ impl PlatformBackend for MockPlatformBackend {
 
     fn update_hud(&self, state: HudState) {
         let mut hist = self.hud_history.lock();
+        // Versioned publishes older than the highest accepted versioned revision are dropped;
+        // revision 0 (unversioned) is always accepted but never resets that high-water mark.
+        // The native Windows backend applies the identical rule.
         if state.revision != 0 {
-            if let Some(last_rev) = hist.last().map(|s| s.revision) {
-                if state.revision < last_rev {
-                    return;
-                }
+            let mut max_rev = self.hud_max_revision.lock();
+            if state.revision < *max_rev {
+                return;
             }
+            *max_rev = state.revision;
         }
         hist.push(state);
     }
@@ -452,5 +466,25 @@ impl PlatformBackend for MockPlatformBackend {
         let val = *flag;
         *flag = false;
         val
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unversioned_hud_publish_does_not_reset_stale_revision_check() {
+        let mock = MockPlatformBackend::new();
+        let at = |revision: u64| HudState {
+            revision,
+            ..HudState::default()
+        };
+        mock.update_hud(at(5));
+        mock.update_hud(at(0));
+        mock.update_hud(at(3)); // stale versioned publish: must be dropped
+        mock.update_hud(at(6));
+        let revs: Vec<u64> = mock.hud_history.lock().iter().map(|s| s.revision).collect();
+        assert_eq!(revs, vec![5, 0, 6]);
     }
 }

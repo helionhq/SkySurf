@@ -53,6 +53,10 @@ pub struct HudRenderOutput {
     /// Maximum vertical line scroll offset when a long confirmation card exceeds the monitor
     /// height bound (`0` when the full prompt fits without scrolling).
     pub max_confirm_scroll: usize,
+    /// `false` when a `Confirming` prompt's minimum layout does not fit `max_logical_height`
+    /// (only possible with the bounded renderer). The surface then holds the minimum layout as a
+    /// fallback that EXCEEDS the bound; callers should choose an alternative confirmation surface.
+    pub confirm_fits_height: bool,
 }
 
 /// Thread-safe (`Send + Sync`) renderer owning the embedded-font glyph cache.
@@ -107,7 +111,9 @@ impl SkysurfRenderer {
 
     /// Renders the floating HUD pill constrained to both `max_logical_width` and
     /// `max_logical_height`, scrolling long confirmation cards by `confirm_scroll_lines` while
-    /// keeping the Cancel and Allow buttons pinned inside the monitor work area.
+    /// keeping the Cancel and Allow buttons pinned inside the monitor work area. When even the
+    /// minimum confirmation layout is taller than `max_logical_height`, the output reports
+    /// `confirm_fits_height == false` (see [`HudRenderOutput::confirm_fits_height`]).
     pub fn render_hud_pill_with_bounds(
         &self,
         state: &skysurf_core::HudState,

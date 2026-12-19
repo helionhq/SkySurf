@@ -676,6 +676,10 @@ struct LayoutPlan {
     /// width, holds the complete untruncated wrapped lines (with optional vertical scrolling when
     /// the card would otherwise exceed the monitor height) rendered above a dedicated button row.
     confirm_wrapped: Option<ConfirmWrappedLayout>,
+    /// `false` when a `Confirming` prompt's MINIMUM layout (one text row plus the button row, or
+    /// the single-row capsule) is taller than `max_logical_height`. The minimum layout is still
+    /// planned as a fallback, but callers should pick an alternative confirmation surface.
+    confirm_fits_height: bool,
 }
 
 const CONFIRM_LINE_H: f32 = 19.0;
@@ -714,9 +718,11 @@ fn plan_layout(
             h: HUD_HEIGHT,
             corner_r: HUD_HEIGHT * 0.5,
             confirm_wrapped: None,
+            confirm_fits_height: true,
         };
     }
 
+    let max_h_limit = max_logical_height.filter(|mh| mh.is_finite() && *mh > 0.0);
     let max_w = match monitor_cap {
         Some(cap) => HUD_MAX_WIDTH.min(cap).max(min_w).round(),
         None => HUD_MAX_WIDTH,
@@ -732,18 +738,23 @@ fn plan_layout(
             h: HUD_HEIGHT,
             corner_r: HUD_HEIGHT * 0.5,
             confirm_wrapped: None,
+            confirm_fits_height: max_h_limit
+                .is_none_or(|mh| HUD_HEIGHT + HUD_SHADOW_MARGIN * 2.0 <= mh),
         };
     }
 
     // Expanded wrapped glass card: full width up to monitor cap, zero truncated arguments.
     let w = max_w;
     let chrome_h = CONFIRM_TOP_PAD + CONFIRM_BTN_GAP + PILL_H + CONFIRM_BOTTOM_PAD;
-    let max_visible_lines = max_logical_height
-        .filter(|mh| mh.is_finite() && *mh > 0.0)
-        .map(|mh| {
-            let max_card_h = (mh - HUD_SHADOW_MARGIN * 2.0).max(chrome_h + CONFIRM_LINE_H);
-            ((max_card_h - chrome_h) / CONFIRM_LINE_H).floor().max(1.0) as usize
-        });
+    // Lines that genuinely fit inside the height limit: `Some(None)` means even the minimum
+    // layout (one text row + button row) exceeds the limit, which is NEVER counted as one
+    // available row. The minimum layout is then planned only as a flagged fallback.
+    let fitting_lines: Option<Option<usize>> = max_h_limit.map(|mh| {
+        let avail = mh - HUD_SHADOW_MARGIN * 2.0 - chrome_h;
+        (avail >= CONFIRM_LINE_H).then(|| (avail / CONFIRM_LINE_H).floor() as usize)
+    });
+    let confirm_fits_height = !matches!(fitting_lines, Some(None));
+    let max_visible_lines = fitting_lines.map(|lines| lines.unwrap_or(1));
 
     let full_text_w_px = ((w - PAD_L * 2.0).max(120.0)) * s;
     let mut wrapped =
@@ -775,6 +786,7 @@ fn plan_layout(
             visible_lines,
             max_scroll,
         }),
+        confirm_fits_height,
     }
 }
 
@@ -895,6 +907,7 @@ fn empty_output() -> HudRenderOutput {
         logical_width: 1,
         logical_height: 1,
         max_confirm_scroll: 0,
+        confirm_fits_height: true,
     }
 }
 
@@ -976,6 +989,7 @@ pub(crate) fn render_hud(
     let controls = controls_for(state.phase);
     let cx0 = c.w - PAD_R - controls_width(text, s, controls);
     let mut max_confirm_scroll = 0usize;
+    let confirm_fits_height = plan.confirm_fits_height;
 
     if let Some(wrapped) = plan.confirm_wrapped {
         // Multi-line full-text confirmation card: render wrapped lines (scrollable when taller
@@ -1146,6 +1160,7 @@ pub(crate) fn render_hud(
         logical_width: total_w.ceil() as u32,
         logical_height: total_h.ceil() as u32,
         max_confirm_scroll,
+        confirm_fits_height,
     }
 }
 

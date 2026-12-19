@@ -704,16 +704,35 @@
 
 <script>
 (() => {
+  // The tray opens this page with a single-use `?bootstrap=` code (never the admin bearer).
+  // Strip it from the address bar immediately, then exchange it once for the session bearer.
   const qs = new URLSearchParams(location.search);
-  const TOKEN = qs.get("token") || sessionStorage.getItem("skysurf_token") || "";
-  if (TOKEN) {
-    sessionStorage.setItem("skysurf_token", TOKEN);
-    if (qs.has("token")) history.replaceState(null, "", location.pathname);
+  const BOOTSTRAP_CODE = qs.get("bootstrap") || "";
+  if (qs.has("bootstrap") || qs.has("token")) history.replaceState(null, "", location.pathname);
+  let TOKEN = sessionStorage.getItem("skysurf_token") || "";
+  async function bootstrapSession() {
+    if (!BOOTSTRAP_CODE) return;
+    const res = await fetch("/api/v1/session/bootstrap", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ code: BOOTSTRAP_CODE })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && data.token) {
+      TOKEN = data.token;
+      sessionStorage.setItem("skysurf_token", TOKEN);
+    } else if (!TOKEN) {
+      throw new Error(data.error || ("HTTP " + res.status));
+    }
   }
 
   let cfg = null;
   let dirty = false;
   let draftRev = 0;
+  // True when the user explicitly picked a mode in the segmented control since the last
+  // successful save; sent as `mode_selected` so the server applies it even when it equals the
+  // persisted default (unrelated saves keep the live engine mode).
+  let modeSelectionPending = false;
   let saveChain = Promise.resolve();
   let stopPending = false;
   let stopAckActionSeq = null;
@@ -1205,6 +1224,7 @@ curl -X POST http://127.0.0.1:${port}/api/v1/commands \\
     b.addEventListener("click", () => {
       if (!cfg) return;
       cfg.general.mode = b.dataset.mode;
+      modeSelectionPending = true;
       markDirty();
       renderAll();
       saveConfig(true);
@@ -1226,13 +1246,44 @@ curl -X POST http://127.0.0.1:${port}/api/v1/commands \\
     $("statVoiceSub").textContent = "0 custom terms";
   });
 
+  // Mirrors `Config::ensure_decision_profile_selectable_when_enabled`: when the draft enables
+  // SubQ while a `local_only` decision profile is selected, switch the draft to a selectable
+  // profile BEFORE snapshotting so a save queued behind another save (whose server-side baseline
+  // is already enabled) cannot be resolved back to `local_only` and silently disable SubQ.
+  function resolveEnabledDecisionProfile() {
+    if (!cfg.decision.enabled) return;
+    const list = cfg.providers.decision_providers || (cfg.providers.decision_providers = []);
+    const active = list.find((p) => p.id === cfg.providers.active_decision_id);
+    if (!active || active.kind !== "local_only") return;
+    const existing = list.find((p) => p.kind !== "local_only");
+    if (existing) {
+      cfg.providers.active_decision_id = existing.id;
+    } else {
+      const item = {
+        id: "subq-default",
+        name: "SubQ Snap 1.3",
+        kind: "subq",
+        base_url: (cfg.decision.base_url || "").trim() || "https://api.subq.ai/v1",
+        api_key: cfg.decision.api_key || "",
+        model: (cfg.decision.model || "").trim() || "subq-snap-1.3"
+      };
+      list.push(item);
+      cfg.providers.active_decision_id = item.id;
+    }
+    syncLocalActive();
+  }
+
   function saveConfig(silent) {
     if (!cfg) return Promise.resolve(false);
     // Capture the exact draft and revision synchronously at the moment Save is requested so
     // edits made while waiting behind an earlier save are NOT folded into this request.
     collectForm();
+    resolveEnabledDecisionProfile();
     const submittedRev = draftRev;
     const payload = JSON.parse(JSON.stringify(cfg));
+    const modeSelected = modeSelectionPending;
+    modeSelectionPending = false;
+    payload.mode_selected = modeSelected;
     const run = async () => {
       try {
         const res = await api("PUT", "/api/v1/config", payload);
@@ -1252,6 +1303,7 @@ curl -X POST http://127.0.0.1:${port}/api/v1/commands \\
         }
         return true;
       } catch (e) {
+        if (modeSelected) modeSelectionPending = true;
         toast("Save failed: " + e.message);
         return false;
       }
@@ -1472,6 +1524,7 @@ curl -X POST http://127.0.0.1:${port}/api/v1/commands \\
   async function refreshAll() {
     const [cfgRes] = await Promise.all([api("GET", "/api/v1/config"), refreshStatus()]);
     cfg = cfgRes.config;
+    modeSelectionPending = false;
     $("cfgPathHint").textContent = cfgRes.config_path;
     renderAll();
   }
@@ -1538,7 +1591,10 @@ curl -X POST http://127.0.0.1:${port}/api/v1/commands \\
     return String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c]));
   }
 
-  refreshAll().then(startEvents).catch((e) => toast("Failed loading Skysurf state: " + e.message));
+  bootstrapSession()
+    .then(refreshAll)
+    .then(startEvents)
+    .catch((e) => toast("Failed loading Skysurf state: " + e.message));
 })();
 </script>
 </body>

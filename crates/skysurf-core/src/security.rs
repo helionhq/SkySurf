@@ -133,6 +133,61 @@ pub fn generate_bearer_token(prefix: &str) -> String {
     format!("{prefix}{u1}{u2}")
 }
 
+/// Returns true if `name_or_path` resolves to a shell, script host, or command-execution utility
+/// (or a script file that Windows would hand to one) that must be governed by
+/// `safety.allow_shell_tool` and shell confirmation rules.
+///
+/// Callers that launch through Windows name resolution (Start-menu shortcuts, aliases) must apply
+/// this to the RESOLVED target, not only to the requested name.
+pub fn is_shell_interpreter_app(name_or_path: &str) -> bool {
+    let trimmed = name_or_path.trim().trim_matches('"').trim_matches('\'');
+    let file_part = trimmed.rsplit(['\\', '/']).next().unwrap_or(trimmed);
+    let lower = file_part.to_ascii_lowercase();
+    // Script / installer documents executed by their registered host when shell-executed.
+    const SCRIPT_EXTENSIONS: &[&str] = &[
+        ".bat", ".cmd", ".ps1", ".psm1", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".wsh", ".hta",
+        ".msi", ".scr", ".pif", ".py", ".pyw", ".sh",
+    ];
+    if SCRIPT_EXTENSIONS.iter().any(|ext| lower.ends_with(ext)) {
+        return true;
+    }
+    let stem = lower
+        .strip_suffix(".exe")
+        .or_else(|| lower.strip_suffix(".com"))
+        .or_else(|| lower.strip_suffix(".bat"))
+        .or_else(|| lower.strip_suffix(".cmd"))
+        .unwrap_or(&lower);
+    matches!(
+        stem,
+        "cmd"
+            | "powershell"
+            | "pwsh"
+            | "wscript"
+            | "cscript"
+            | "mshta"
+            | "wt"
+            | "windowsterminal"
+            | "bash"
+            | "sh"
+            | "wsl"
+            | "wslg"
+            | "python"
+            | "python3"
+            | "py"
+            | "node"
+            | "rundll32"
+            | "regsvr32"
+            | "msiexec"
+            | "schtasks"
+            | "sc"
+            | "net"
+            | "netsh"
+            | "reg"
+            | "certutil"
+            | "bitsadmin"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

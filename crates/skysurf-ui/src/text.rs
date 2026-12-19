@@ -21,6 +21,14 @@ const MAX_CACHED_GLYPHS: usize = 4096;
 
 pub const ELLIPSIS: char = '…';
 
+/// Private-use codepoint emitted by [`TextEngine::wrap_untruncated`] for each significant space
+/// that a line break would otherwise hide. It renders as a synthesized open-box `␣` glyph, so it
+/// can never be confused with a literal `·` (or any other character) in the source text; literal
+/// occurrences of this codepoint in the input are escaped to [`LITERAL_MARKER_ESCAPE`].
+pub const WS_MARKER: char = '\u{E000}';
+/// Replacement for literal [`WS_MARKER`] codepoints found in text passed to `wrap_untruncated`.
+pub const LITERAL_MARKER_ESCAPE: char = '\u{FFFD}';
+
 /// Duration of one shimmer sweep across status text.
 pub const SHIMMER_PERIOD_MS: u64 = 1700;
 
@@ -147,7 +155,16 @@ impl TextEngine {
         // Rasterize outside the lock so concurrent renderers do not serialize on it.
         let size = key.1 as f32 / 10.0;
         let f = fonts();
-        let glyph = if f.has_any(ch) {
+        // The whitespace marker is ALWAYS synthesized, even if an embedded font maps that
+        // private-use codepoint, so it keeps its unmistakable `␣` shape.
+        let marker = if ch == WS_MARKER {
+            synthesize(ch, size, kind == FontKind::Bold)
+        } else {
+            None
+        };
+        let glyph = if let Some(g) = marker {
+            g
+        } else if f.has_any(ch) {
             let (_, font) = f.resolve(kind, ch);
             let (metrics, coverage) = font.rasterize(ch, size);
             Glyph { metrics, coverage }
@@ -364,8 +381,8 @@ impl TextEngine {
 
     /// Wraps `text` into lines each no wider than `max_w` WITHOUT truncating or dropping any
     /// characters, preserving significant whitespace (repeated spaces, leading/trailing spaces,
-    /// and spaces at line-break boundaries rendered explicitly with `·` when a wrap would
-    /// otherwise hide them). Long tokens like file paths split cleanly across lines.
+    /// and spaces at line-break boundaries rendered explicitly with [`WS_MARKER`] (drawn as `␣`)
+    /// when a wrap would otherwise hide them; literal marker codepoints are escaped). Long tokens like file paths split cleanly across lines.
     /// Used for security confirmation prompts so every argument remains readable before approval.
     pub fn wrap_untruncated(&self, kind: FontKind, px: f32, text: &str, max_w: f32) -> Vec<String> {
         let mut lines: Vec<String> = Vec::new();
@@ -387,7 +404,11 @@ impl TextEngine {
         for (p_idx, para) in paragraphs.iter().enumerate() {
             let clean: String = para
                 .chars()
-                .map(|c| if c == '\t' { ' ' } else { sanitize(c) })
+                .map(|c| match c {
+                    '\t' => ' ',
+                    WS_MARKER => LITERAL_MARKER_ESCAPE,
+                    c => sanitize(c),
+                })
                 .collect();
             if clean.is_empty() {
                 if p_idx + 1 < paragraphs.len() || !lines.is_empty() {
@@ -446,8 +467,9 @@ impl TextEngine {
                             continue;
                         }
                         // Wrapping here: a line break would hide the whitespace separator, so
-                        // render the exact separator count explicitly with `·` before wrapping.
-                        let visible_ws: String = "·".repeat(token.len());
+                        // render the exact separator count explicitly with markers before wrapping.
+                        let visible_ws: String =
+                            std::iter::repeat_n(WS_MARKER, token.len()).collect();
                         let cand_tail = format!("{cur}{visible_ws}");
                         if self.measure(kind, px, &cand_tail) <= max_w {
                             lines.push(cand_tail);
@@ -461,9 +483,9 @@ impl TextEngine {
                     }
                 }
 
-                // Leading or trailing whitespace at a line boundary: render explicitly with `·`
+                // Leading or trailing whitespace at a line boundary: render explicitly with markers
                 // so significant spaces (e.g. trailing space in a quoted filename) stay visible.
-                let visible_ws: String = "·".repeat(token.len());
+                let visible_ws: String = std::iter::repeat_n(WS_MARKER, token.len()).collect();
                 let cand = format!("{cur}{visible_ws}");
                 if self.measure(kind, px, &cand) <= max_w {
                     cur = cand;
@@ -721,7 +743,7 @@ impl TextEngine {
 }
 
 fn is_synthesized(ch: char) -> bool {
-    matches!(ch, '↵' | '⏎' | '✓' | '✔' | '✅')
+    matches!(ch, '↵' | '⏎' | '✓' | '✔' | '✅' | WS_MARKER)
 }
 
 /// Vector-rasterizes symbols that none of the embedded fonts contain (return key, check mark),
@@ -737,6 +759,13 @@ fn synthesize(ch: char, px: f32, bold: bool) -> Option<Glyph> {
     let m = sw * 0.75;
     let mut pb = tiny_skia::PathBuilder::new();
     match ch {
+        WS_MARKER => {
+            // Open box `␣`: a bracket sitting on the baseline, visually unlike any punctuation.
+            pb.move_to(m, h * 0.45);
+            pb.line_to(m, h - m);
+            pb.line_to(w - m, h - m);
+            pb.line_to(w - m, h * 0.45);
+        }
         '↵' | '⏎' => {
             let hs = (h * 0.30).max(1.5);
             let ym = h - m - hs;

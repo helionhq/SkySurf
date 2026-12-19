@@ -20,47 +20,38 @@ impl SafetyVerdict {
     }
 }
 
-/// Returns true if `name_or_path` resolves to a shell, script host, or command-execution utility
-/// that must be governed by `safety.allow_shell_tool` and shell confirmation rules.
-pub fn is_shell_interpreter_app(name_or_path: &str) -> bool {
-    let trimmed = name_or_path.trim().trim_matches('"').trim_matches('\'');
-    let file_part = trimmed.rsplit(['\\', '/']).next().unwrap_or(trimmed);
-    let lower = file_part.to_ascii_lowercase();
-    let stem = lower
-        .strip_suffix(".exe")
-        .or_else(|| lower.strip_suffix(".com"))
-        .or_else(|| lower.strip_suffix(".bat"))
-        .or_else(|| lower.strip_suffix(".cmd"))
-        .unwrap_or(&lower);
-    matches!(
-        stem,
-        "cmd"
-            | "powershell"
-            | "pwsh"
-            | "wscript"
-            | "cscript"
-            | "mshta"
-            | "wt"
-            | "windowsterminal"
-            | "bash"
-            | "sh"
-            | "wsl"
-            | "wslg"
-            | "python"
-            | "python3"
-            | "py"
-            | "node"
-            | "rundll32"
-            | "regsvr32"
-            | "msiexec"
-            | "schtasks"
-            | "sc"
-            | "net"
-            | "netsh"
-            | "reg"
-            | "certutil"
-            | "bitsadmin"
-    )
+pub use skysurf_core::is_shell_interpreter_app;
+
+/// What the platform determined an `OpenApp` would actually launch (Windows resolves friendly
+/// names through aliases and Start-menu shortcuts whose targets the requested name cannot reveal).
+#[derive(Debug, Clone, Copy)]
+pub enum LaunchResolution<'a> {
+    /// No platform resolution performed: classify the requested name only.
+    RequestedNameOnly,
+    /// Every concrete target the launch may run.
+    Targets(&'a [String]),
+    /// The platform could not determine what would run (e.g. an unresolvable shortcut).
+    Unresolvable,
+}
+
+impl<'a> LaunchResolution<'a> {
+    pub fn from_targets(targets: Option<&'a [String]>) -> Self {
+        match targets {
+            Some(t) => Self::Targets(t),
+            None => Self::Unresolvable,
+        }
+    }
+
+    /// First resolved target that is a shell/script interpreter, if any.
+    pub fn interpreter_target(&self) -> Option<&'a str> {
+        match self {
+            Self::Targets(t) => t
+                .iter()
+                .map(String::as_str)
+                .find(|t| is_shell_interpreter_app(t)),
+            _ => None,
+        }
+    }
 }
 
 fn is_terminal_window(win: Option<&WindowInfo>) -> bool {
@@ -100,6 +91,32 @@ pub async fn evaluate_action_safety(
     cfg: &Config,
     subq: Option<&SubqClient>,
 ) -> SafetyVerdict {
+    evaluate_action_safety_with_launch(
+        user_goal,
+        action,
+        latest_screenshot_b64,
+        ui_elements,
+        active_window,
+        cfg,
+        subq,
+        LaunchResolution::RequestedNameOnly,
+    )
+    .await
+}
+
+/// Like [`evaluate_action_safety`], additionally applying the shell/confirmation policy to the
+/// platform-resolved launch target(s) of an `OpenApp` action.
+#[allow(clippy::too_many_arguments)]
+pub async fn evaluate_action_safety_with_launch(
+    user_goal: &str,
+    action: &AgentAction,
+    latest_screenshot_b64: Option<&str>,
+    ui_elements: &[UiElement],
+    active_window: Option<&WindowInfo>,
+    cfg: &Config,
+    subq: Option<&SubqClient>,
+    launch: LaunchResolution<'_>,
+) -> SafetyVerdict {
     if !cfg.safety.require_confirm_high_risk {
         return SafetyVerdict::allow();
     }
@@ -110,7 +127,7 @@ pub async fn evaluate_action_safety(
     }
 
     // Local fast heuristic check backed by trusted UIA & active-window metadata
-    let local = quick_heuristic_risk(action, ui_elements, active_window);
+    let local = quick_heuristic_risk_with_launch(action, ui_elements, active_window, launch);
     match local {
         LocalRisk::AlwaysSafe => SafetyVerdict::allow(),
         LocalRisk::DefinitelyHigh(reason) => SafetyVerdict {
@@ -228,18 +245,144 @@ const DESTRUCTIVE_MULTIWORD_PATTERNS: &[&str] = &[
 /// interpreters (e.g. `powershell -Command "Remove-Item ..."` or `cmd /c del ...`), without
 /// matching accidental substrings inside ordinary prose like `"board meeting"`.
 fn contains_destructive_command(text: &str) -> bool {
-    contains_destructive_command_inner(text, 0)
+    contains_destructive_command_inner(text, 0, false)
 }
 
-fn contains_destructive_command_inner(text: &str, depth: u8) -> bool {
+/// Result of scanning free-form command text for destructive commands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CommandScan {
+    /// No destructive command token at any boundary.
+    Clean,
+    /// A destructive token appears only after a delimiter that sits inside quoted literal text
+    /// (e.g. `git commit -m "fix (del handling)"`), so it may be an argument rather than a command.
+    Ambiguous,
+    /// A destructive command at a real statement/block/subexpression boundary (or quoting could
+    /// not be tracked reliably).
+    Destructive,
+}
+
+/// Classifies command text: the naive delimiter scan decides whether anything destructive-looking
+/// is present at all, and a quote-aware scan decides whether it is at a real command boundary.
+/// The quote-aware pass can only downgrade `Destructive` to `Ambiguous` (review), never to `Clean`.
+fn classify_command_text(text: &str) -> CommandScan {
+    if !contains_destructive_command_inner(text, 0, false) {
+        CommandScan::Clean
+    } else if contains_destructive_command_inner(text, 0, true) {
+        CommandScan::Destructive
+    } else {
+        CommandScan::Ambiguous
+    }
+}
+
+const COMMAND_DELIMITERS: [char; 10] = ['\n', '\r', ';', '|', '&', '`', '{', '}', '(', ')'];
+
+/// Splits `lower` on command delimiters that are OUTSIDE quoted literals, while still treating
+/// `$( ... )` inside double quotes as an executable subexpression. Newlines always split and reset
+/// quoting. Returns `None` when quoting cannot be tracked reliably (escaped quotes, backticks, or
+/// unbalanced quotes) so callers fall back to the conservative naive split.
+fn split_segments_quote_aware(lower: &str) -> Option<Vec<String>> {
+    if lower.contains('`')
+        || lower.contains("\\\"")
+        || lower.contains("\\'")
+        || lower.contains("^\"")
+    {
+        return None;
+    }
+    #[derive(Clone, Copy)]
+    enum Ctx {
+        Single,
+        Double,
+        SubExpr(u32),
+    }
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut stack: Vec<Ctx> = Vec::new();
+    let chars: Vec<char> = lower.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '\n' || ch == '\r' {
+            out.push(std::mem::take(&mut cur));
+            stack.clear();
+            i += 1;
+            continue;
+        }
+        match stack.last().copied() {
+            Some(Ctx::Single) => {
+                cur.push(ch);
+                if ch == '\'' {
+                    stack.pop();
+                }
+            }
+            Some(Ctx::Double) => {
+                if ch == '$' && chars.get(i + 1) == Some(&'(') {
+                    cur.push('$');
+                    out.push(std::mem::take(&mut cur));
+                    stack.push(Ctx::SubExpr(1));
+                    i += 2;
+                    continue;
+                }
+                cur.push(ch);
+                if ch == '"' {
+                    stack.pop();
+                }
+            }
+            top => {
+                if ch == '"' {
+                    stack.push(Ctx::Double);
+                    cur.push(ch);
+                } else if ch == '\'' {
+                    stack.push(Ctx::Single);
+                    cur.push(ch);
+                } else if COMMAND_DELIMITERS.contains(&ch) {
+                    out.push(std::mem::take(&mut cur));
+                    if let Some(Ctx::SubExpr(d)) = top {
+                        let next = match ch {
+                            '(' => d + 1,
+                            ')' => d - 1,
+                            _ => d,
+                        };
+                        stack.pop();
+                        if next > 0 {
+                            stack.push(Ctx::SubExpr(next));
+                        }
+                    }
+                } else {
+                    cur.push(ch);
+                }
+            }
+        }
+        i += 1;
+    }
+    if !stack.is_empty() {
+        // Unbalanced quoting / subexpression: cannot tell literal text from commands.
+        return None;
+    }
+    out.push(cur);
+    Some(out)
+}
+
+fn contains_destructive_command_inner(text: &str, depth: u8, quote_aware: bool) -> bool {
     if depth > 4 {
         return true;
     }
     let lower = text.to_ascii_lowercase();
     // Split on statement, pipeline, subexpression, and block delimiters so destructive commands
     // inside PowerShell/shell blocks such as `if (Test-Path ...) { Remove-Item ... }` are always
-    // inspected at their command-token boundary.
-    for raw_segment in lower.split(['\n', '\r', ';', '|', '&', '`', '{', '}', '(', ')']) {
+    // inspected at their command-token boundary. In quote-aware mode, delimiters inside quoted
+    // literals (other than `$( ... )` subexpressions) do not start new commands.
+    let segments: Vec<String> = if quote_aware {
+        match split_segments_quote_aware(&lower) {
+            Some(segs) => segs,
+            None => return contains_destructive_command_inner(text, depth, false),
+        }
+    } else {
+        lower
+            .split(COMMAND_DELIMITERS)
+            .map(str::to_string)
+            .collect()
+    };
+    for raw_segment in &segments {
         let mut s = raw_segment.trim();
         // Strip leading subshell / prompt / invocation markers (`$`, `.`, `@`, `!`) and quotes.
         s = s.trim_start_matches(['$', '.', '@', '!', ' ']);
@@ -255,7 +398,8 @@ fn contains_destructive_command_inner(text: &str, depth: u8) -> bool {
         // `if exist foo.txt del /f foo.txt`, `for %f in ... do del %f`).
         if let Some(after_do) = s.find(" do ") {
             let tail = s[after_do + 4..].trim();
-            if !tail.is_empty() && contains_destructive_command_inner(tail, depth + 1) {
+            if !tail.is_empty() && contains_destructive_command_inner(tail, depth + 1, quote_aware)
+            {
                 return true;
             }
         }
@@ -313,7 +457,7 @@ fn contains_destructive_command_inner(text: &str, depth: u8) -> bool {
         // for destructive or obfuscated/encoded commands.
         if is_shell_interpreter_app(first_tok) && !rest.is_empty() {
             let arg_tokens = split_shell_args(rest);
-            if inspect_interpreter_args(&arg_tokens, depth + 1)
+            if inspect_interpreter_args(&arg_tokens, depth + 1, quote_aware)
                 != InterpreterArgsSafety::ClearlyNonDestructive
             {
                 return true;
@@ -374,7 +518,11 @@ fn split_shell_args(s: &str) -> Vec<String> {
 /// whenever the arguments contain an encoded/script flag (`-enc`, `-EncodedCommand`, `-File`),
 /// invoke a destructive command (recursively checked), or pass non-benign / ambiguous flags
 /// whose payload cannot be reliably proven safe.
-fn inspect_interpreter_args(args: &[String], depth: u8) -> InterpreterArgsSafety {
+fn inspect_interpreter_args(
+    args: &[String],
+    depth: u8,
+    quote_aware: bool,
+) -> InterpreterArgsSafety {
     if args.is_empty() {
         return InterpreterArgsSafety::ClearlyNonDestructive;
     }
@@ -446,7 +594,7 @@ fn inspect_interpreter_args(args: &[String], depth: u8) -> InterpreterArgsSafety
         return InterpreterArgsSafety::ClearlyNonDestructive;
     }
     for cmd in extracted_commands {
-        if contains_destructive_command_inner(&cmd, depth) {
+        if contains_destructive_command_inner(&cmd, depth, quote_aware) {
             return InterpreterArgsSafety::DestructiveOrOpaque;
         }
         if !is_strictly_readonly_shell_command(&cmd) {
@@ -504,10 +652,25 @@ fn normalized_shortcut_tokens(keys: &str) -> Vec<String> {
     out
 }
 
+#[cfg(test)]
 fn quick_heuristic_risk(
     action: &AgentAction,
     ui_elements: &[UiElement],
     active_window: Option<&WindowInfo>,
+) -> LocalRisk {
+    quick_heuristic_risk_with_launch(
+        action,
+        ui_elements,
+        active_window,
+        LaunchResolution::RequestedNameOnly,
+    )
+}
+
+fn quick_heuristic_risk_with_launch(
+    action: &AgentAction,
+    ui_elements: &[UiElement],
+    active_window: Option<&WindowInfo>,
+    launch: LaunchResolution<'_>,
 ) -> LocalRisk {
     match action {
         AgentAction::Scroll { .. }
@@ -517,9 +680,16 @@ fn quick_heuristic_risk(
         | AgentAction::MediaControl { .. } => LocalRisk::AlwaysSafe,
 
         AgentAction::OpenApp { name_or_path, args } => {
-            if is_shell_interpreter_app(name_or_path) {
+            let resolved_interpreter = launch.interpreter_target();
+            if is_shell_interpreter_app(name_or_path) || resolved_interpreter.is_some() {
+                let name_or_path = match resolved_interpreter {
+                    Some(t) if !is_shell_interpreter_app(name_or_path) => {
+                        format!("{name_or_path} (resolves to {t})")
+                    }
+                    _ => name_or_path.clone(),
+                };
                 if !args.is_empty() {
-                    if inspect_interpreter_args(args, 0)
+                    if inspect_interpreter_args(args, 0, false)
                         != InterpreterArgsSafety::ClearlyNonDestructive
                     {
                         return LocalRisk::DefinitelyHigh(format!(
@@ -534,6 +704,11 @@ fn quick_heuristic_risk(
                 }
                 return LocalRisk::NeedsReview(format!(
                     "Launching shell/script interpreter: {name_or_path}"
+                ));
+            }
+            if matches!(launch, LaunchResolution::Unresolvable) {
+                return LocalRisk::NeedsReview(format!(
+                    "Launch target of `{name_or_path}` could not be resolved and classified"
                 ));
             }
             LocalRisk::AlwaysSafe
@@ -618,7 +793,7 @@ fn quick_heuristic_risk(
             let submits = *submit || text.contains('\n') || text.contains('\r');
             if submits {
                 if is_terminal_window(active_window) {
-                    if contains_destructive_command(text) {
+                    if classify_command_text(text) == CommandScan::Destructive {
                         return LocalRisk::DefinitelyHigh(format!(
                             "Potentially destructive terminal command: \"{}\"",
                             text.replace('\r', "").replace('\n', "\\n")
@@ -645,8 +820,13 @@ fn quick_heuristic_risk(
         AgentAction::Drag { .. } => LocalRisk::AlwaysSafe,
 
         AgentAction::RunCommand { command, .. } => {
-            if contains_destructive_command(command) {
+            let scan = classify_command_text(command);
+            if scan == CommandScan::Destructive {
                 LocalRisk::DefinitelyHigh(format!("Destructive shell command: `{command}`"))
+            } else if scan == CommandScan::Ambiguous {
+                LocalRisk::NeedsReview(format!(
+                    "Shell command with destructive-looking quoted text: `{command}`"
+                ))
             } else if is_strictly_readonly_shell_command(command) {
                 LocalRisk::AlwaysSafe
             } else {
@@ -716,6 +896,77 @@ mod tests {
             focused: false,
             value: None,
         }
+    }
+
+    fn run(cmd: &str) -> AgentAction {
+        AgentAction::RunCommand {
+            command: cmd.into(),
+            shell: "powershell".into(),
+        }
+    }
+
+    #[test]
+    fn quoted_literal_parentheses_downgrade_to_review_but_real_blocks_stay_high() {
+        // Literal text inside quotes is not a command boundary: review, not hard-High.
+        for cmd in [
+            "git commit -m \"fix (del handling)\"",
+            "Write-Host 'Cleanup (rm old files)'",
+            "echo \"a; rm -rf /\"",
+        ] {
+            assert!(
+                matches!(
+                    quick_heuristic_risk(&run(cmd), &[], None),
+                    LocalRisk::NeedsReview(_)
+                ),
+                "{cmd} should need review"
+            );
+        }
+        // Real subexpressions/blocks and unreliable quoting remain DefinitelyHigh.
+        for cmd in [
+            "Write-Output (Remove-Item C:\\x)",
+            "echo \"$(rm -rf x)\"",
+            "echo \\\"; rm -rf x",
+            "echo \"unterminated; rm -rf x",
+            "powershell -Command \"Get-Date; Remove-Item x\"",
+            "if exist C:\\temp\\old.txt (del /f C:\\temp\\old.txt)",
+        ] {
+            assert!(
+                matches!(
+                    quick_heuristic_risk(&run(cmd), &[], None),
+                    LocalRisk::DefinitelyHigh(_)
+                ),
+                "{cmd} should stay DefinitelyHigh"
+            );
+        }
+    }
+
+    #[test]
+    fn open_app_policy_uses_resolved_launch_targets() {
+        let action = AgentAction::OpenApp {
+            name_or_path: "My Tools".into(),
+            args: vec![],
+        };
+        assert!(matches!(
+            quick_heuristic_risk(&action, &[], None),
+            LocalRisk::AlwaysSafe
+        ));
+        let targets = vec!["C:\\Windows\\System32\\cmd.exe".to_string()];
+        assert!(matches!(
+            quick_heuristic_risk_with_launch(
+                &action,
+                &[],
+                None,
+                LaunchResolution::Targets(&targets)
+            ),
+            LocalRisk::NeedsReview(_)
+        ));
+        assert!(matches!(
+            quick_heuristic_risk_with_launch(&action, &[], None, LaunchResolution::Unresolvable),
+            LocalRisk::NeedsReview(_)
+        ));
+        assert!(is_shell_interpreter_app("C:\\Users\\me\\Desktop\\run.bat"));
+        assert!(is_shell_interpreter_app("payload.vbs"));
+        assert!(!is_shell_interpreter_app("notepad.exe"));
     }
 
     #[tokio::test]

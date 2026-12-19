@@ -391,6 +391,28 @@ impl Default for SafetyConfig {
     }
 }
 
+/// Result of a successful [`Config::save`]: `config.toml` was durably replaced in both cases.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SaveOutcome {
+    /// `config.toml` saved and any revocation journal handled.
+    Complete,
+    /// `config.toml` saved, but an existing revocation tombstone journal could not be read, so it
+    /// was left in place (fail closed: it is never removed blindly, which could restore revoked
+    /// grants). Startup will refuse to load until it is readable again or recovered with
+    /// [`Config::recover_revocation_journal`].
+    JournalRecoveryRequired(String),
+}
+
+impl SaveOutcome {
+    /// User-facing warning when the save needs follow-up journal recovery.
+    pub fn warning(&self) -> Option<&str> {
+        match self {
+            SaveOutcome::Complete => None,
+            SaveOutcome::JournalRecoveryRequired(msg) => Some(msg),
+        }
+    }
+}
+
 /// Structured validation diagnostics for CLI `--check-config` and Settings UI.
 #[derive(Debug, Clone)]
 pub struct ConfigReport {
@@ -745,7 +767,7 @@ impl Config {
         }
     }
 
-    pub fn save(&self, path: &Path) -> Result<()> {
+    pub fn save(&self, path: &Path) -> Result<SaveOutcome> {
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent).with_context(|| {
@@ -803,17 +825,63 @@ impl Config {
         // Once `config.toml` is durably saved with no remaining tombstoned device IDs,
         // clean up any fallback revocation tombstone journal. Never remove an unreadable journal.
         let tombstone_path = revocation_journal_path(path);
-        if let Ok(revoked) = read_revocation_tombstones(path) {
-            let still_present = self
+        match read_revocation_tombstones(path) {
+            Ok(revoked) => {
+                let still_present = self
+                    .remote
+                    .paired_devices
+                    .iter()
+                    .any(|d| revoked.iter().any(|r| r == &d.id));
+                if !still_present && tombstone_path.exists() {
+                    let _ = std::fs::remove_file(&tombstone_path);
+                }
+                Ok(SaveOutcome::Complete)
+            }
+            Err(e) => Ok(SaveOutcome::JournalRecoveryRequired(format!(
+                "Settings were saved, but the revocation journal {} could not be read ({}) and was kept. Skysurf will not start until it is readable again; run `skysurf --recover-revocation-journal` to revoke all paired devices and reset it.",
+                tombstone_path.display(),
+                e.root_cause()
+            ))),
+        }
+    }
+
+    /// Recovery path for a revocation journal that cannot be read. Never restores grants from an
+    /// unreadable journal: if the journal is readable its tombstones are applied normally,
+    /// otherwise EVERY paired device is revoked (fail closed) before the journal is removed.
+    /// Returns the number of paired devices removed.
+    pub fn recover_revocation_journal(config_path: &Path) -> Result<usize> {
+        let mut cfg = if config_path.exists() {
+            let raw = std::fs::read_to_string(config_path)
+                .with_context(|| format!("Failed reading config at {}", config_path.display()))?;
+            Self::from_toml_str(&raw)
+                .with_context(|| format!("Invalid TOML in {}", config_path.display()))?
+        } else {
+            Config::default()
+        };
+        let before = cfg.remote.paired_devices.len();
+        match read_revocation_tombstones(config_path) {
+            Ok(revoked) => cfg
                 .remote
                 .paired_devices
-                .iter()
-                .any(|d| revoked.iter().any(|r| r == &d.id));
-            if !still_present && tombstone_path.exists() {
-                let _ = std::fs::remove_file(&tombstone_path);
+                .retain(|d| !revoked.iter().any(|r| r == &d.id)),
+            Err(_) => cfg.remote.paired_devices.clear(),
+        }
+        let removed = before - cfg.remote.paired_devices.len();
+        // Persist the fail-closed device list FIRST so removing the journal can never re-expose
+        // a revoked grant.
+        cfg.save(config_path)?;
+        let journal = revocation_journal_path(config_path);
+        match std::fs::remove_file(&journal) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(anyhow::Error::new(e).context(format!(
+                    "Paired devices were revoked in config.toml, but the revocation journal {} could not be removed",
+                    journal.display()
+                )))
             }
         }
-        Ok(())
+        Ok(removed)
     }
 
     /// Persists a revoked device ID into a sibling tombstone journal when `config.toml` itself
@@ -1040,7 +1108,7 @@ fn read_revocation_tombstones(config_path: &Path) -> Result<Vec<String>> {
             .collect()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
         Err(e) => Err(anyhow::Error::new(e).context(format!(
-            "Failed reading revocation journal {}",
+            "Failed reading revocation journal {} (run `skysurf --recover-revocation-journal` to revoke all paired devices and reset it)",
             path.display()
         ))),
     }
@@ -1241,6 +1309,48 @@ model = "subq-snap-1.3"
             validate_provider_base_url("https://user@ai-gateway.vercel.sh/v1", "llm.base_url")
                 .is_err()
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_journal_reports_recovery_and_recovers_fail_closed() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("skysurf-rev-bad-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.toml");
+        let mut cfg = Config::default();
+        cfg.remote.paired_devices.push(PairedDevice {
+            id: "dev-a".into(),
+            name: "Phone".into(),
+            platform: "ios".into(),
+            token_hash: "abc".into(),
+            paired_at_ms: 1,
+            last_seen_ms: 1,
+        });
+        assert_eq!(cfg.save(&cfg_path).unwrap(), SaveOutcome::Complete);
+        Config::record_revocation_tombstone(&cfg_path, "dev-a").unwrap();
+        let journal = revocation_journal_path(&cfg_path);
+        std::fs::set_permissions(&journal, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read_to_string(&journal).is_ok() {
+            // Running with privileges that bypass file modes: nothing to assert.
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        // TOML is saved, but the outcome must flag that the journal still needs recovery.
+        let outcome = cfg.save(&cfg_path).unwrap();
+        assert!(matches!(outcome, SaveOutcome::JournalRecoveryRequired(_)));
+        assert!(
+            journal.exists(),
+            "unreadable journal must never be removed blindly"
+        );
+        assert!(Config::load_persisted_or_default(Some(&cfg_path)).is_err());
+
+        // Recovery revokes every grant (cannot know which the journal held) and clears it.
+        assert_eq!(Config::recover_revocation_journal(&cfg_path).unwrap(), 1);
+        assert!(!journal.exists());
+        let (reloaded, _) = Config::load_persisted_or_default(Some(&cfg_path)).unwrap();
+        assert!(reloaded.remote.paired_devices.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

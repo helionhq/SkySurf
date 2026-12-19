@@ -1,6 +1,8 @@
 use crate::prompts::{build_quick_answer_prompt, build_system_prompt};
 use crate::router::{route_utterance, RoutePlan};
-use crate::safety::{evaluate_action_safety, is_shell_interpreter_app};
+use crate::safety::{
+    evaluate_action_safety_with_launch, is_shell_interpreter_app, LaunchResolution,
+};
 use crate::session::AgentSession;
 use anyhow::{anyhow, Result};
 use parking_lot::{Mutex, RwLock};
@@ -93,6 +95,33 @@ enum ConfirmResult {
     NonInteractive(String),
 }
 
+/// Returns why an `OpenApp` must be blocked under `safety.allow_shell_tool = false`, judging the
+/// requested name AND every platform-resolved target (fail closed when unresolvable).
+fn open_app_shell_block_reason(
+    name_or_path: &str,
+    resolved: Option<&[String]>,
+    cfg: &Config,
+) -> Option<String> {
+    if cfg.safety.allow_shell_tool {
+        return None;
+    }
+    if is_shell_interpreter_app(name_or_path) {
+        return Some(format!(
+            "launching shell/interpreter `{name_or_path}` is disabled (safety.allow_shell_tool = false)"
+        ));
+    }
+    match resolved {
+        None => Some(format!(
+            "the launch target of `{name_or_path}` could not be verified while shell/interpreter launches are disabled (safety.allow_shell_tool = false)"
+        )),
+        Some(targets) => targets.iter().find(|t| is_shell_interpreter_app(t)).map(|t| {
+            format!(
+                "`{name_or_path}` resolves to shell/interpreter `{t}`, which is disabled (safety.allow_shell_tool = false)"
+            )
+        }),
+    }
+}
+
 /// Waits while `paused` is true, registering for `resume_notify` BEFORE rechecking `paused`
 /// so a concurrent `notify_waiters()` from Resume can never be lost. Returns `true` if cancelled.
 async fn wait_while_paused(
@@ -132,6 +161,9 @@ pub struct AgentEngine {
     next_prompt_id: AtomicU64,
     /// False in headless one-shot CLI mode (`--run`) where no interactive confirmation UI exists.
     interactive: AtomicBool,
+    /// Operator-imposed mode ceiling (CLI `--guide` / `--dry-run`): when set, any run that would
+    /// otherwise execute in `Drive` (global mode OR a per-run/remote override) runs in this mode.
+    mode_ceiling: Mutex<Option<AgentMode>>,
     last_dispatched_voice_turn: Mutex<Option<u64>>,
     started_instant: Instant,
 }
@@ -156,6 +188,7 @@ impl AgentEngine {
             next_run_id: AtomicU64::new(0),
             next_prompt_id: AtomicU64::new(0),
             interactive: AtomicBool::new(true),
+            mode_ceiling: Mutex::new(None),
             last_dispatched_voice_turn: Mutex::new(None),
             started_instant: Instant::now(),
         }
@@ -164,6 +197,21 @@ impl AgentEngine {
     /// Configures whether interactive confirmation prompts are available (set `false` in `--run`).
     pub fn set_interactive(&self, interactive: bool) {
         self.interactive.store(interactive, Ordering::Release);
+    }
+
+    /// Imposes a non-input mode ceiling (`Guide` or `DryRun`) for the whole process lifetime, so
+    /// neither the configured mode nor a per-run override (e.g. a paired device requesting
+    /// `Drive`) can reach native input. `Drive` / `None` clears the ceiling.
+    pub fn set_mode_ceiling(&self, ceiling: Option<AgentMode>) {
+        *self.mode_ceiling.lock() = ceiling.filter(|m| *m != AgentMode::Drive);
+    }
+
+    /// Applies the operator mode ceiling to a requested run mode.
+    fn clamp_to_mode_ceiling(&self, requested: AgentMode) -> AgentMode {
+        match *self.mode_ceiling.lock() {
+            Some(ceiling) if requested == AgentMode::Drive => ceiling,
+            _ => requested,
+        }
     }
 
     /// True if a native OS action is still unwinding on the backend.
@@ -182,8 +230,9 @@ impl AgentEngine {
     /// to cancel all admitted/active runs for `device_id`. Combined with checking live device
     /// membership under `run_state` during command admission, a revoked device can neither
     /// continue an existing run nor admit a new one after revocation.
+    /// The live runtime mode is preserved atomically (see [`Self::update_config_preserving_mode`]).
     pub fn revoke_device(&self, device_id: &str, runtime_cfg: Config) -> bool {
-        self.update_config(runtime_cfg);
+        self.update_config_preserving_mode(runtime_cfg);
         self.cancel_runs_for_device(device_id)
     }
 
@@ -192,11 +241,29 @@ impl AgentEngine {
     }
 
     pub fn update_config(&self, config: Config) {
-        let mode = config.general.mode;
+        self.install_config(config, false);
+    }
+
+    /// Publishes `config` while keeping the CURRENT live `general.mode`, read and applied under
+    /// the same revision write lock so a concurrent `set_mode` (tray, CLI override, explicit
+    /// Control Center selection) can never be overwritten by a stale snapshot.
+    pub fn update_config_preserving_mode(&self, config: Config) {
+        self.install_config(config, true);
+    }
+
+    fn install_config(&self, config: Config, preserve_live_mode: bool) {
         let position = config.hud.bar_position;
         let max_steps = config.general.max_steps;
-        let next_rev = Arc::new(EngineRevision::from_config(config));
-        *self.revision.write() = next_rev;
+        let mut next_rev = EngineRevision::from_config(config);
+        let mode = {
+            let mut w = self.revision.write();
+            if preserve_live_mode {
+                next_rev.config.general.mode = w.config.general.mode;
+            }
+            let mode = next_rev.config.general.mode;
+            *w = Arc::new(next_rev);
+            mode
+        };
         {
             let mut h = self.hud.lock();
             h.mode = mode;
@@ -1042,7 +1109,7 @@ impl AgentEngine {
         let cfg = &rev.config;
         let llm_snapshot = rev.llm.as_deref();
         let subq_snapshot = rev.subq.as_deref();
-        let active_mode = mode_override.unwrap_or(cfg.general.mode);
+        let active_mode = self.clamp_to_mode_ceiling(mode_override.unwrap_or(cfg.general.mode));
 
         self.set_hud(|h| {
             h.phase = HudPhase::Routing;
@@ -1106,13 +1173,22 @@ impl AgentEngine {
                 tier_label,
                 ..
             } => {
-                if let AgentAction::OpenApp { name_or_path, .. } = &action {
-                    if !cfg.safety.allow_shell_tool && is_shell_interpreter_app(name_or_path) {
-                        return Err(anyhow!(
-                            "Shell/interpreter launch `{name_or_path}` is disabled (safety.allow_shell_tool = false)"
-                        ));
+                let launch_targets = match &action {
+                    AgentAction::OpenApp { name_or_path, .. } => {
+                        let resolved = self.backend.resolve_app_targets(name_or_path).await;
+                        if let Some(msg) =
+                            open_app_shell_block_reason(name_or_path, resolved.as_deref(), cfg)
+                        {
+                            return Err(anyhow!("{msg}"));
+                        }
+                        Some(resolved)
                     }
-                }
+                    _ => None,
+                };
+                let launch = match &launch_targets {
+                    Some(resolved) => LaunchResolution::from_targets(resolved.as_deref()),
+                    None => LaunchResolution::RequestedNameOnly,
+                };
                 self.set_hud(|h| {
                     h.phase = HudPhase::Acting;
                     h.step = 1;
@@ -1138,7 +1214,7 @@ impl AgentEngine {
                             elapsed_ms: task_started.elapsed().as_millis() as u64,
                         });
                     }
-                    v = evaluate_action_safety(
+                    v = evaluate_action_safety_with_launch(
                         utterance,
                         &action,
                         None,
@@ -1146,6 +1222,7 @@ impl AgentEngine {
                         active_win.as_ref(),
                         cfg,
                         subq_snapshot,
+                        launch,
                     ) => v
                 };
                 if verdict.require_confirmation {
@@ -1472,8 +1549,14 @@ impl AgentEngine {
             }
 
             let mut need_refresh_screen = false;
+            // Summary of the last action in this batch that actually EXECUTED successfully
+            // (kept separate from the HUD's pending tool label so skipped/blocked calls are never
+            // reported as completed).
             let mut last_action_summary = String::new();
             let mut redirected_mid_batch = false;
+            // Set when an explicit full-monitor `read_screen` in this batch captured (and committed)
+            // a DIFFERENT monitor than the one whose screenshot planned this batch's coordinates.
+            let mut read_moved_monitor = false;
             // Retain EVERY explicit `read_screen` observation in call order and deliver them
             // after all tool results in this assistant turn (OpenAI tool-call protocol invariant).
             let mut pending_read_screen_obs: Vec<(DesktopSnapshot, Option<String>)> = Vec::new();
@@ -1605,25 +1688,29 @@ impl AgentEngine {
                     continue;
                 }
 
-                // Enforce allow_shell_tool on shell/script interpreter launches via open_app too
-                if let AgentAction::OpenApp { name_or_path, .. } = &action {
-                    if !cfg.safety.allow_shell_tool && is_shell_interpreter_app(name_or_path) {
-                        session.push_tool_result(
-                            &tc.id,
-                            &tc.name,
-                            json!({
-                                "ok": false,
-                                "error": format!("Blocked: launching shell/interpreter `{name_or_path}` is disabled when safety.allow_shell_tool = false.")
-                            })
-                            .to_string(),
-                        );
-                        continue;
+                // Enforce allow_shell_tool on shell/script interpreter launches via open_app too,
+                // applied to the platform-RESOLVED target(s) (Start-menu shortcuts / aliases).
+                let launch_targets = match &action {
+                    AgentAction::OpenApp { name_or_path, .. } => {
+                        let resolved = self.backend.resolve_app_targets(name_or_path).await;
+                        if let Some(msg) =
+                            open_app_shell_block_reason(name_or_path, resolved.as_deref(), cfg)
+                        {
+                            session.push_tool_result(
+                                &tc.id,
+                                &tc.name,
+                                json!({"ok": false, "error": format!("Blocked: {msg}")})
+                                    .to_string(),
+                            );
+                            continue;
+                        }
+                        Some(resolved)
                     }
-                }
+                    _ => None,
+                };
 
                 // Update HUD live with EVERY tool call (without mutating desktop-wide mode)
                 let label = action.hud_label();
-                last_action_summary = label.clone();
                 self.set_hud(|h| {
                     h.phase = HudPhase::Acting;
                     h.step = step;
@@ -1678,6 +1765,12 @@ impl AgentEngine {
                     let cap_ms = cap_started.elapsed().as_millis() as u64;
                     steps_taken += 1;
                     if snap.frame.is_some() {
+                        // The read committed its source monitor as the live coordinate grid; if
+                        // that differs from the monitor used to plan this batch, remaining
+                        // coordinate actions must not run against the new grid.
+                        if snap.monitor.bounds != observed_monitor_bounds {
+                            read_moved_monitor = true;
+                        }
                         settle_prev_frame = snap.frame.clone();
                         // Only full-screen captures represent the full target window for safety review.
                         if region.is_none() {
@@ -1730,10 +1823,12 @@ impl AgentEngine {
                     continue;
                 }
 
-                // If a previous action in this batch changed focus/window (`safety_frame.is_none()`)
-                // and the foreground window moved to a DIFFERENT monitor than the one whose
-                // screenshot produced this batch's coordinates, stop the batch before executing
-                // any coordinate-bearing action so clicks/scrolls never land on the wrong screen.
+                // If an explicit read in this batch captured a different monitor, or a previous
+                // action changed focus/window (`safety_frame.is_none()`) and the foreground window
+                // moved to a DIFFERENT monitor than the one whose screenshot produced this batch's
+                // coordinates, stop the batch before executing any coordinate-bearing action so
+                // clicks/scrolls never land on the wrong screen. Already-delivered read results and
+                // their images are preserved and attached during the replan refresh.
                 let uses_coords = matches!(
                     action,
                     AgentAction::Click { .. }
@@ -1743,9 +1838,16 @@ impl AgentEngine {
                         | AgentAction::Scroll { x: Some(_), .. }
                         | AgentAction::Scroll { y: Some(_), .. }
                 );
-                if safety_frame.is_none() && uses_coords {
-                    let live_mon = self.backend.active_monitor().bounds;
-                    if live_mon != observed_monitor_bounds {
+                if uses_coords {
+                    let monitor_changed = read_moved_monitor
+                        || (safety_frame.is_none()
+                            && self.backend.active_monitor().bounds != observed_monitor_bounds);
+                    if monitor_changed {
+                        self.set_hud(|h| {
+                            if let Some(badge) = &mut h.active_tool {
+                                badge.ok = Some(false);
+                            }
+                        });
                         for rem in &response.tool_calls[tc_idx..] {
                             session.push_tool_result(
                                 &rem.id,
@@ -1753,7 +1855,7 @@ impl AgentEngine {
                                 json!({
                                     "ok": false,
                                     "skipped": true,
-                                    "message": "Skipped: foreground window moved to a different monitor; inspect the updated screen before using coordinates."
+                                    "message": "Skipped: the active monitor changed since this batch was planned; inspect the updated screen before using coordinates."
                                 })
                                 .to_string(),
                             );
@@ -1833,7 +1935,7 @@ impl AgentEngine {
                                 elapsed_ms: task_started.elapsed().as_millis() as u64,
                             });
                         }
-                        v = evaluate_action_safety(
+                        v = evaluate_action_safety_with_launch(
                             &current_goal,
                             &action,
                             shot_b64.as_deref(),
@@ -1841,6 +1943,10 @@ impl AgentEngine {
                             last_active_window.as_ref(),
                             cfg,
                             subq,
+                            match &launch_targets {
+                                Some(resolved) => LaunchResolution::from_targets(resolved.as_deref()),
+                                None => LaunchResolution::RequestedNameOnly,
+                            },
                         ) => v
                     };
                     if verdict.require_confirmation {
@@ -1965,6 +2071,9 @@ impl AgentEngine {
                 if outcome.needs_refresh_screenshot {
                     need_refresh_screen = true;
                 }
+                if outcome.ok {
+                    last_action_summary = label.clone();
+                }
 
                 // Update tool badge with completion latency
                 self.set_hud(|h| {
@@ -2086,10 +2195,15 @@ impl AgentEngine {
                             if let Ok((done, prob, ms)) = verified {
                                 debug!(done, prob, ms, "SubQ completion verification");
                                 if done && prob >= 0.88 {
+                                    let summary = if last_action_summary.is_empty() {
+                                        format!("Done: {current_goal}")
+                                    } else {
+                                        format!("Done: {last_action_summary}")
+                                    };
                                     return Ok(TaskResult {
                                         completed: true,
                                         cancelled: false,
-                                        summary: format!("Done: {last_action_summary}"),
+                                        summary,
                                         steps_taken,
                                         tier_used: format!("{model_used} + SubQ"),
                                         elapsed_ms: task_started.elapsed().as_millis() as u64,
@@ -2744,6 +2858,33 @@ mod tests {
             }
         });
         format!("http://{addr}/v1")
+    }
+
+    #[tokio::test]
+    async fn operator_mode_ceiling_blocks_per_run_drive_override() {
+        let backend = Arc::new(MockPlatformBackend::new());
+        let engine = AgentEngine::new(backend.clone(), Config::default());
+        engine.set_mode_ceiling(Some(AgentMode::DryRun));
+        let _ = engine
+            .execute_command_with_mode("open notepad".into(), Some(AgentMode::Drive))
+            .await;
+        assert!(
+            !backend.calls.lock().iter().any(|c| c.kind == "open_app"),
+            "a Drive override must not reach native actions under a Dry Run ceiling"
+        );
+    }
+
+    #[test]
+    fn open_app_shell_block_applies_to_resolved_targets() {
+        let mut cfg = Config::default();
+        cfg.safety.allow_shell_tool = false;
+        let ps = vec!["C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe".to_string()];
+        assert!(open_app_shell_block_reason("My Tools", Some(&ps), &cfg).is_some());
+        assert!(open_app_shell_block_reason("My Tools", None, &cfg).is_some());
+        let np = vec!["notepad.exe".to_string()];
+        assert!(open_app_shell_block_reason("notepad", Some(&np), &cfg).is_none());
+        cfg.safety.allow_shell_tool = true;
+        assert!(open_app_shell_block_reason("My Tools", Some(&ps), &cfg).is_none());
     }
 
     #[tokio::test]

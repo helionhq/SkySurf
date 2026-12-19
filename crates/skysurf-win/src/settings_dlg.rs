@@ -843,38 +843,13 @@ fn save(hwnd: HWND) {
     // coordinator so ALL config.toml writes serialize under one commit lock. Keep the dialog open
     // with the user's draft intact until the coordinator confirms the write succeeded or returns
     // an error to show here.
+    //
+    // Start the reply receiver FIRST: if it cannot be created, nothing is submitted and the draft
+    // stays editable, so a save can never be committed without the dialog learning its outcome.
     let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
     patch.reply = Some(Arc::new(Mutex::new(Some(reply_tx))));
-    SETTINGS.with(|s| {
-        if let Some(st) = s.borrow_mut().as_mut() {
-            st.saving = true;
-        }
-    });
-    unsafe {
-        let _ = EnableWindow(c.save_btn, false);
-    }
-    if events
-        .send(ShellEvent::QuickSettingsSubmitted(Box::new(patch)))
-        .is_err()
-    {
-        SETTINGS.with(|s| {
-            if let Some(st) = s.borrow_mut().as_mut() {
-                st.saving = false;
-            }
-        });
-        unsafe {
-            let _ = EnableWindow(c.save_btn, true);
-        }
-        error_box(
-            hwnd,
-            "Skysurf coordinator is no longer running; settings could not be saved.",
-            false,
-        );
-        return;
-    }
-
     let hwnd_raw = hwnd_to_isize(hwnd);
-    let _ = std::thread::Builder::new()
+    let spawned = std::thread::Builder::new()
         .name("skysurf-settings-reply".into())
         .spawn(move || {
             let res = reply_rx.recv().unwrap_or_else(|_| {
@@ -896,6 +871,54 @@ fn save(hwnd: HWND) {
                 }
             }
         });
+    if let Err(e) = spawned {
+        // `patch` (and its reply sender) is dropped unsubmitted; the draft remains editable.
+        error_box(
+            hwnd,
+            &format!("Could not start the settings save worker; nothing was saved:\n{e}"),
+            false,
+        );
+        return;
+    }
+
+    // Freeze the whole draft while the save is pending so edits made after submission can never
+    // be silently discarded when the dialog closes on success; failure re-enables everything.
+    SETTINGS.with(|s| {
+        if let Some(st) = s.borrow_mut().as_mut() {
+            st.saving = true;
+        }
+    });
+    set_draft_controls_enabled(&c, false);
+    if let Err(tokio::sync::mpsc::error::SendError(ShellEvent::QuickSettingsSubmitted(patch))) =
+        events.send(ShellEvent::QuickSettingsSubmitted(Box::new(patch)))
+    {
+        // Route the failure through the reply worker so the result handler re-enables the draft
+        // and reports it exactly once.
+        patch.respond(Err(
+            "Skysurf coordinator is no longer running; settings could not be saved.".to_string(),
+        ));
+    }
+}
+
+/// Enables or disables every editable control plus Save while a save is pending.
+fn set_draft_controls_enabled(c: &Controls, enabled: bool) {
+    for h in [
+        c.llm_key,
+        c.model,
+        c.effort,
+        c.voice_key,
+        c.subq_key,
+        c.subq_enabled,
+        c.voice_hotkey,
+        c.text_hotkey,
+        c.bar,
+        c.mode,
+        c.save_btn,
+    ] {
+        unsafe {
+            let _ = EnableWindow(h, enabled);
+        }
+    }
 }
 
 /// Moves EVERY direct child window of `parent` vertically by `delta` pixels (including controls
@@ -1072,17 +1095,17 @@ unsafe extern "system" fn settings_wndproc(
             } else {
                 Err("Unknown settings commit result.".to_string())
             };
-            let save_btn = SETTINGS.with(|s| {
+            let ctrls = SETTINGS.with(|s| {
                 let mut borrow = s.borrow_mut();
                 if let Some(st) = borrow.as_mut() {
                     st.saving = false;
-                    Some(st.ctrls.save_btn)
+                    Some(st.ctrls)
                 } else {
                     None
                 }
             });
-            if let Some(btn) = save_btn {
-                let _ = EnableWindow(btn, true);
+            if let Some(c) = ctrls {
+                set_draft_controls_enabled(&c, true);
             }
             match res {
                 Ok(()) => {

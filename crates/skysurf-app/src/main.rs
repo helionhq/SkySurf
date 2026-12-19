@@ -12,7 +12,8 @@ use skysurf_ai::{
 use skysurf_core::{
     now_epoch_ms, AgentMode, Annotation, AnnotationColor, AnnotationKind, BarPosition, ClickRipple,
     Config, ConfirmPrompt, CursorVisualState, DragTrail, HotkeySpec, HudHitAction, HudPhase,
-    HudState, MouseButton, OverlayState, PlatformBackend, RiskLevel, ToolCallBadge, TrayState,
+    HudState, MouseButton, OverlayState, PlatformBackend, RiskLevel, SaveOutcome, ToolCallBadge,
+    TrayState,
 };
 use skysurf_ui::SkysurfRenderer;
 use skysurf_win::{
@@ -37,7 +38,13 @@ fn attach_parent_console_if_cli() {
         let s = arg.to_string_lossy();
         matches!(
             s.as_ref(),
-            "-h" | "--help" | "-V" | "--version" | "--check-config" | "--run" | "--render-demo"
+            "-h" | "--help"
+                | "-V"
+                | "--version"
+                | "--check-config"
+                | "--run"
+                | "--render-demo"
+                | "--recover-revocation-journal"
         ) || s.starts_with("--run=")
             || s.starts_with("--render-demo=")
     });
@@ -79,17 +86,22 @@ struct Cli {
     #[arg(long)]
     run: Option<String>,
 
-    /// Override mode to Guide (on-screen annotations only)
+    /// Force Guide mode (on-screen annotations only) for this process; no run can use Drive
     #[arg(long)]
     guide: bool,
 
-    /// Override mode to Dry-Run (plan without clicking or typing)
+    /// Force Dry-Run mode (plan without clicking or typing) for this process; no run can use Drive
     #[arg(long)]
     dry_run: bool,
 
     /// Render PNG previews of all HUD pill states, overlay annotations, and tray icons into DIR
     #[arg(long, value_name = "DIR")]
     render_demo: Option<PathBuf>,
+
+    /// Recover from an unreadable device revocation journal by revoking ALL paired devices
+    /// (fail closed), then removing the journal, and exit
+    #[arg(long)]
+    recover_revocation_journal: bool,
 }
 
 struct ActiveVoiceSession {
@@ -205,9 +217,33 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
+    // Only the long-running tray instance takes the per-config exclusive OS file lock, and it does
+    // so BEFORE its authoritative config load so two Skysurf tray instances cannot run concurrently
+    // against the same `config.toml` (preventing stale paired-device grants and competing Control
+    // Center listeners on fallback ports). One-shot `--run` and `--check-config` never take it.
+    let cfg_path_hint = cli.config.clone().unwrap_or_else(Config::resolve_path);
+
+    if cli.recover_revocation_journal {
+        // Writes config.toml, so it must not race a running tray instance.
+        let _lock = acquire_instance_lock(&cfg_path_hint)?;
+        let removed = Config::recover_revocation_journal(&cfg_path_hint)?;
+        println!(
+            "Recovered revocation journal for {} ({removed} paired device(s) revoked). Re-pair any devices you still trust.",
+            cfg_path_hint.display()
+        );
+        return Ok(());
+    }
+
+    let is_tray_instance = !cli.check_config && cli.run.is_none();
+    let _instance_lock = if is_tray_instance {
+        Some(acquire_instance_lock(&cfg_path_hint)?)
+    } else {
+        None
+    };
+
     // Keep persisted on-disk config separate from runtime environment overrides so unrelated
     // saves never leak env-derived API keys into `config.toml`.
-    let (persisted_cfg, cfg_path) = Config::load_persisted_or_default(cli.config.as_deref())?;
+    let (persisted_cfg, cfg_path) = Config::load_persisted_or_default(Some(&cfg_path_hint))?;
     let mut runtime_cfg = persisted_cfg.with_env_overrides();
     if cli.guide {
         runtime_cfg.general.mode = AgentMode::Guide;
@@ -227,14 +263,16 @@ fn main() -> Result<()> {
         return runtime.block_on(run_check_config(&runtime_cfg, &cfg_path));
     }
 
-    // Acquire a per-config exclusive OS file lock so two Skysurf tray instances cannot run
-    // concurrently against the same `config.toml` (preventing stale paired-device grants and
-    // competing Control Center listeners on fallback ports).
-    let _instance_lock = acquire_instance_lock(&cfg_path)?;
-
     let (win_backend, shell_rx) = WinPlatformBackend::new(runtime_cfg.clone())?;
     let backend_arc = Arc::new(win_backend.clone());
     let engine = Arc::new(AgentEngine::new(backend_arc.clone(), runtime_cfg.clone()));
+    // `--guide` / `--dry-run` are operator guarantees, not just defaults: enforce them as a
+    // ceiling that tray/Control Center mode changes and per-run remote overrides cannot lift.
+    if cli.guide {
+        engine.set_mode_ceiling(Some(AgentMode::Guide));
+    } else if cli.dry_run {
+        engine.set_mode_ceiling(Some(AgentMode::DryRun));
+    }
 
     // One-shot CLI command mode: run non-interactively so actions requiring user confirmation
     // fail cleanly with a descriptive error instead of waiting forever without a shell loop.
@@ -617,7 +655,9 @@ async fn run_event_coordinator(
                 let mut persisted = control_state.persisted_config_snapshot();
                 persisted.general.mode = mode;
                 engine.set_mode(mode);
-                if let Err(err) = persisted.save(&cfg_path) {
+                let save_res = persisted.save(&cfg_path);
+                report_save_warning(&engine, &save_res);
+                if let Err(err) = save_res {
                     warn!(error = %err, "Failed saving mode change to config");
                     engine.show_error(format!(
                         "Mode changed live, but config could not be saved and may revert on restart: {err}"
@@ -635,7 +675,9 @@ async fn run_event_coordinator(
                 engine.set_bar_position(pos);
                 let runtime_cfg = engine.config_snapshot();
                 backend.apply_config(&runtime_cfg);
-                if let Err(err) = persisted.save(&cfg_path) {
+                let save_res = persisted.save(&cfg_path);
+                report_save_warning(&engine, &save_res);
+                if let Err(err) = save_res {
                     warn!(error = %err, "Failed saving bar position change to config");
                     engine.show_error(format!(
                         "Bar position changed live, but config could not be saved and may revert on restart: {err}"
@@ -703,7 +745,9 @@ async fn run_event_coordinator(
                 } else {
                     let mut persisted = control_state.persisted_config_snapshot();
                     persisted.general.start_on_login = enabled;
-                    if let Err(err) = persisted.save(&cfg_path) {
+                    let save_res = persisted.save(&cfg_path);
+                    report_save_warning(&engine, &save_res);
+                    if let Err(err) = save_res {
                         warn!(error = %err, "Failed saving startup preference to config");
                         match backend.set_startup_enabled(prev_enabled) {
                             Ok(()) => {
@@ -720,10 +764,8 @@ async fn run_event_coordinator(
                     } else {
                         control_state.clear_pending_disk_revocations();
                         control_state.set_persisted_config(persisted.clone());
-                        let live_mode = engine.config_snapshot().general.mode;
-                        let mut runtime_cfg = persisted.with_env_overrides();
-                        runtime_cfg.general.mode = live_mode;
-                        engine.update_config(runtime_cfg);
+                        // Preserve the live mode atomically inside the engine's revision swap.
+                        engine.update_config_preserving_mode(persisted.with_env_overrides());
                     }
                 }
             }
@@ -734,7 +776,9 @@ async fn run_event_coordinator(
                 let live_mode = engine.config_snapshot().general.mode;
                 match apply_quick_settings_patch(&mut persisted, &patch, &cfg_path, live_mode) {
                     Ok(runtime_cfg) => {
-                        if let Err(err) = persisted.save(&cfg_path) {
+                        let save_res = persisted.save(&cfg_path);
+                        report_save_warning(&engine, &save_res);
+                        if let Err(err) = save_res {
                             warn!(error = %err, "Failed saving updated Quick Settings config");
                             let msg =
                                 format!("Quick Settings could not be saved to config.toml: {err}");
@@ -747,8 +791,12 @@ async fn run_event_coordinator(
                             );
                             control_state.clear_pending_disk_revocations();
                             control_state.set_persisted_config(persisted);
-                            engine.update_config(runtime_cfg.clone());
-                            backend.apply_config(&runtime_cfg);
+                            if patch.mode.is_some() {
+                                engine.update_config(runtime_cfg);
+                            } else {
+                                engine.update_config_preserving_mode(runtime_cfg);
+                            }
+                            backend.apply_config(&engine.config_snapshot());
                             patch.respond(Ok(()));
                         }
                     }
@@ -1505,6 +1553,14 @@ fn acquire_instance_lock(cfg_path: &Path) -> Result<std::fs::File> {
             "Failed locking instance file {}",
             lock_path.display()
         ))),
+    }
+}
+
+/// Surfaces a successful save that still needs revocation journal recovery.
+fn report_save_warning(engine: &AgentEngine, res: &Result<SaveOutcome>) {
+    if let Some(msg) = res.as_ref().ok().and_then(SaveOutcome::warning) {
+        warn!(warning = %msg, "Config saved but revocation journal needs recovery");
+        engine.show_error(msg.to_string());
     }
 }
 

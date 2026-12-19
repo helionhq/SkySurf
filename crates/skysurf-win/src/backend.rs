@@ -19,7 +19,7 @@ use skysurf_core::{
     ScreenFrame, UiElement, WindowCommand, WindowInfo,
 };
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicIsize, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
@@ -53,6 +53,9 @@ pub(crate) struct Shared {
     pub config: RwLock<Config>,
     pub events: UnboundedSender<ShellEvent>,
     pub hud: Mutex<HudState>,
+    /// Highest NON-ZERO `HudState::revision` accepted so far (only touched while holding `hud`),
+    /// so an unversioned revision-0 publish can never reset stale-revision rejection.
+    hud_max_revision: AtomicU64,
     pub overlay: Mutex<OverlayState>,
     /// Control window of the running shell loop (0 when not running).
     pub ctrl_hwnd: AtomicIsize,
@@ -194,6 +197,7 @@ impl WinPlatformBackend {
             config: RwLock::new(config),
             events: tx,
             hud: Mutex::new(hud),
+            hud_max_revision: AtomicU64::new(0),
             overlay: Mutex::new(OverlayState::default()),
             ctrl_hwnd: AtomicIsize::new(0),
             quit_requested: AtomicBool::new(false),
@@ -685,9 +689,19 @@ impl PlatformBackend for WinPlatformBackend {
     async fn open_app(&self, name_or_path: &str, args: &[String]) -> Result<String> {
         let name = name_or_path.to_string();
         let args = args.to_vec();
-        tokio::task::spawn_blocking(move || os_actions::open_app(&name, &args))
+        // Enforce the shell-disable policy on the RESOLVED launch target inside the worker.
+        let deny_interpreters = !self.shared.config.read().safety.allow_shell_tool;
+        tokio::task::spawn_blocking(move || os_actions::open_app(&name, &args, deny_interpreters))
             .await
             .map_err(|e| anyhow!("open_app task failed: {e}"))?
+    }
+
+    async fn resolve_app_targets(&self, name_or_path: &str) -> Option<Vec<String>> {
+        let name = name_or_path.to_string();
+        tokio::task::spawn_blocking(move || os_actions::resolve_launch_targets(&name))
+            .await
+            .ok()
+            .flatten()
     }
 
     async fn open_url(&self, url: &str) -> Result<()> {
@@ -734,8 +748,17 @@ impl PlatformBackend for WinPlatformBackend {
     fn update_hud(&self, state: HudState) {
         {
             let mut hud = self.shared.hud.lock();
-            if state.revision != 0 && state.revision < hud.revision {
-                return;
+            // Same rule as `MockPlatformBackend::update_hud`: versioned publishes older than the
+            // highest accepted versioned revision are dropped; revision 0 is always accepted but
+            // never lowers that high-water mark.
+            if state.revision != 0 {
+                let max_rev = self.shared.hud_max_revision.load(Ordering::Acquire);
+                if state.revision < max_rev {
+                    return;
+                }
+                self.shared
+                    .hud_max_revision
+                    .store(state.revision, Ordering::Release);
             }
             if !matches!(
                 state.phase,

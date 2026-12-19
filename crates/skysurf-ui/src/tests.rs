@@ -991,8 +991,17 @@ fn confirmation_wraps_and_respects_monitor_width_bound() {
         );
     }
 
+    assert!(out_top.confirm_fits_height);
+
+    // A height limit below the minimum confirmation layout is reported as an explicit no-fit
+    // (the minimum layout is still rendered as a fallback, matching the previous behavior).
+    let no_fit = r.render_hud_pill_with_bounds(&tall, 1.5, 520.0, 60.0, 0);
+    assert!(!no_fit.confirm_fits_height);
+    assert!(no_fit.logical_height > 60);
+    assert!(r.render_hud_pill(&tall, 1.5).confirm_fits_height);
+
     // Whitespace preservation in wrap_untruncated: double spaces stay intact on same row and
-    // render explicitly as `·` across a wrap boundary.
+    // render explicitly as whitespace markers across a wrap boundary, distinct from literal `·`.
     let te = crate::text::TextEngine::new();
     let single = te.wrap_untruncated(
         crate::text::FontKind::Regular,
@@ -1009,10 +1018,16 @@ fn confirmation_wraps_and_respects_monitor_width_bound() {
     );
     assert!(wrapped.len() >= 2, "expected wrap: {wrapped:?}");
     let joined = wrapped.join("");
+    let marker_pair: String = [crate::text::WS_MARKER; 2].iter().collect();
     assert!(
-        joined.contains("··"),
+        joined.contains(&marker_pair),
         "wrapped double space must stay explicitly visible: {wrapped:?}"
     );
+    assert!(te.can_render(crate::text::WS_MARKER));
+    // Literal `·` stays literal and literal marker codepoints are escaped, so a rendered marker
+    // always means a real space.
+    let literal = te.wrap_untruncated(crate::text::FontKind::Regular, 14.0, "a·b\u{E000}c", 400.0);
+    assert_eq!(literal, vec!["a·b\u{FFFD}c"]);
 }
 
 #[test]
