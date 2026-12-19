@@ -3,7 +3,7 @@
 
 use super::{interjection_text, truncate, ModelTurn, Observation, ToolCall, ToolResult};
 use crate::codex_auth;
-use crate::settings::SettingsStore;
+use crate::settings::{ChatgptAuth, SettingsStore};
 use anyhow::{anyhow, bail, Result};
 use futures_util::StreamExt;
 use serde_json::{json, Value};
@@ -135,20 +135,7 @@ impl CodexSession {
     }
 
     async fn auth(&self, force_refresh: bool) -> Result<crate::settings::ChatgptAuth> {
-        let mut auth = self.store.get().chatgpt.auth.ok_or_else(|| {
-            anyhow!("Not signed in to ChatGPT. Open Skysurf → Settings → Sign in with ChatGPT.")
-        })?;
-        let changed = if force_refresh {
-            codex_auth::refresh(&mut auth).await?;
-            true
-        } else {
-            codex_auth::ensure_fresh(&mut auth).await?
-        };
-        if changed {
-            let saved = auth.clone();
-            let _ = self.store.update(|s| s.chatgpt.auth = Some(saved));
-        }
-        Ok(auth)
+        current_auth(&self.store, force_refresh).await
     }
 
     fn body(&self) -> Value {
@@ -249,15 +236,18 @@ impl CodexSession {
 
     async fn read_stream(&mut self, resp: reqwest::Response) -> Result<ModelTurn> {
         let mut stream = resp.bytes_stream();
-        let mut buf = String::new();
+        // Bytes, not text: a chunk can end in the middle of a multi-byte character, so only
+        // complete events (which always end on a character boundary) are decoded.
+        let mut buf: Vec<u8> = Vec::new();
         let mut items: Vec<Value> = Vec::new();
         let mut reasoning = String::new();
         let mut completed = false;
         'outer: while let Some(chunk) = stream.next().await {
             let chunk = chunk.map_err(|e| anyhow!("ChatGPT stream ended early: {e}"))?;
-            buf.push_str(&String::from_utf8_lossy(&chunk));
-            while let Some(idx) = buf.find("\n\n") {
-                let event: String = buf.drain(..idx + 2).collect();
+            buf.extend_from_slice(&chunk);
+            while let Some(idx) = buf.windows(2).position(|w| w == b"\n\n") {
+                let raw: Vec<u8> = buf.drain(..idx + 2).collect();
+                let event = String::from_utf8_lossy(&raw).replace('\r', "");
                 let data: String = event
                     .lines()
                     .filter_map(|l| l.strip_prefix("data:"))
@@ -302,8 +292,9 @@ impl CodexSession {
                 }
             }
         }
-        if !completed && items.is_empty() {
-            bail!("ChatGPT stream ended before a response");
+        if !completed {
+            // Partial output (e.g. only a reasoning item) is not a finished turn; retry instead.
+            bail!("ChatGPT stream ended before the response completed");
         }
 
         let mut turn = ModelTurn {
@@ -353,16 +344,47 @@ impl CodexSession {
 }
 
 /// Fetches the model list available to this ChatGPT account (best effort).
-pub async fn list_models(store: &SettingsStore) -> Result<Vec<String>> {
-    let mut auth = store
-        .get()
-        .chatgpt
-        .auth
-        .ok_or_else(|| anyhow!("Not signed in"))?;
-    if codex_auth::ensure_fresh(&mut auth).await? {
-        let saved = auth.clone();
-        let _ = store.update(|s| s.chatgpt.auth = Some(saved));
+/// Returns valid ChatGPT credentials, refreshing them if needed.
+///
+/// Refreshes are serialized (refresh tokens rotate, so two concurrent refreshes would invalidate
+/// each other), and refreshed tokens are only saved if the user is still signed in to the same
+/// session, so a refresh that finishes after sign-out can't sign them back in.
+async fn current_auth(store: &SettingsStore, force_refresh: bool) -> Result<ChatgptAuth> {
+    static REFRESH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let not_signed_in =
+        || anyhow!("Not signed in to ChatGPT. Open Skysurf → Settings → Sign in with ChatGPT.");
+    let before = store.get().chatgpt.auth.ok_or_else(not_signed_in)?;
+    if !force_refresh && !codex_auth::needs_refresh(&before) {
+        return Ok(before);
     }
+    let _guard = REFRESH.lock().await;
+    // Re-read: another caller may have refreshed (or the user signed out) while we waited.
+    let mut auth = store.get().chatgpt.auth.ok_or_else(not_signed_in)?;
+    if auth.refresh != before.refresh {
+        return Ok(auth);
+    }
+    codex_auth::refresh(&mut auth).await?;
+    let original = before.refresh;
+    let fresh = auth.clone();
+    let mut still_signed_in = false;
+    let _ = store.update(|s| {
+        if s.chatgpt
+            .auth
+            .as_ref()
+            .is_some_and(|a| a.refresh == original)
+        {
+            s.chatgpt.auth = Some(fresh);
+            still_signed_in = true;
+        }
+    });
+    if !still_signed_in {
+        return Err(not_signed_in());
+    }
+    Ok(auth)
+}
+
+pub async fn list_models(store: &SettingsStore) -> Result<Vec<String>> {
+    let auth = current_auth(store, false).await?;
     let resp = crate::agent::chat::http_client()
         .get("https://chatgpt.com/backend-api/codex/models?client_version=1.0.0")
         .bearer_auth(&auth.access)

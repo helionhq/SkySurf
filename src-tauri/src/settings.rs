@@ -236,6 +236,18 @@ fn import_legacy() -> Option<Settings> {
     if let Some(hk) = get("hotkeys", "voice_toggle") {
         s.hotkey = hk;
     }
+    // Preferences the user may have turned off in 0.1 must stay off after upgrading.
+    let get_bool = |section: &str, key: &str| {
+        v.get(section)
+            .and_then(|t| t.get(key))
+            .and_then(|b| b.as_bool())
+    };
+    if let Some(allow) = get_bool("safety", "allow_shell_tool") {
+        s.allow_shell = allow;
+    }
+    if let Some(start) = get_bool("general", "start_on_login") {
+        s.launch_at_login = start;
+    }
     tracing::info!("imported settings from Skysurf 0.1 config");
     Some(s)
 }

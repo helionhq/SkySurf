@@ -8,7 +8,7 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use futures_util::{SinkExt, StreamExt};
 use parking_lot::Mutex;
 use serde_json::Value;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
@@ -27,16 +27,78 @@ pub trait VoiceSink: Send + Sync {
     fn final_text(&self, text: String);
 }
 
+/// The live session: its id (to fence off stale sessions) and its cancellation token.
+type Current = Arc<Mutex<Option<(u64, CancellationToken)>>>;
+
 pub struct Voice {
-    session: Mutex<Option<CancellationToken>>,
+    session: Current,
+    next_id: AtomicU64,
     muted: Arc<AtomicBool>,
 }
 
 impl Default for Voice {
     fn default() -> Self {
         Self {
-            session: Mutex::new(None),
+            session: Arc::new(Mutex::new(None)),
+            next_id: AtomicU64::new(1),
             muted: Arc::new(AtomicBool::new(false)),
+        }
+    }
+}
+
+/// Forwards events only while its session is the current one, so a session that is still
+/// winding down can never overwrite the state of the session that replaced it.
+struct SessionSink {
+    id: u64,
+    current: Current,
+    inner: Arc<dyn VoiceSink>,
+    /// Set once this session has reported an error, so its final "off" doesn't hide it.
+    errored: AtomicBool,
+}
+
+impl SessionSink {
+    fn is_current(&self) -> bool {
+        self.current.lock().as_ref().map(|(id, _)| *id) == Some(self.id)
+    }
+
+    /// Called when the session ends by itself or is stopped.
+    fn finish(&self) {
+        let mut cur = self.current.lock();
+        let was_current = cur.as_ref().map(|(id, _)| *id) == Some(self.id);
+        if was_current {
+            *cur = None; // a dead session must not look active
+        }
+        let replaced = cur.is_some();
+        drop(cur);
+        // Report "off" unless a newer session owns the state or we already showed an error.
+        if !replaced && !self.errored.load(Ordering::SeqCst) {
+            self.inner.state("off", None);
+        }
+    }
+}
+
+impl VoiceSink for SessionSink {
+    fn state(&self, state: &str, message: Option<String>) {
+        if self.is_current() {
+            if state == "error" {
+                self.errored.store(true, Ordering::SeqCst);
+            }
+            self.inner.state(state, message);
+        }
+    }
+    fn partial(&self, text: &str) {
+        if self.is_current() {
+            self.inner.partial(text);
+        }
+    }
+    fn level(&self, rms: f32) {
+        if self.is_current() {
+            self.inner.level(rms);
+        }
+    }
+    fn final_text(&self, text: String) {
+        if self.is_current() {
+            self.inner.final_text(text);
         }
     }
 }
@@ -58,15 +120,24 @@ impl Voice {
     }
 
     pub fn stop(&self) {
-        if let Some(c) = self.session.lock().take() {
+        if let Some((_, c)) = self.session.lock().take() {
             c.cancel();
         }
     }
 
     pub fn start(&self, api_key: String, keyterms: Vec<String>, sink: Arc<dyn VoiceSink>) {
-        self.stop();
         let cancel = CancellationToken::new();
-        *self.session.lock() = Some(cancel.clone());
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        if let Some((_, old)) = self.session.lock().replace((id, cancel.clone())) {
+            old.cancel();
+        }
+        let session_sink = Arc::new(SessionSink {
+            id,
+            current: self.session.clone(),
+            inner: sink,
+            errored: AtomicBool::new(false),
+        });
+        let sink: Arc<dyn VoiceSink> = session_sink.clone();
         let muted = self.muted.clone();
         sink.state("connecting", None);
 
@@ -96,9 +167,8 @@ impl Voice {
                 sink.clone(),
             )
             .await;
-            if !cancel.is_cancelled() {
-                cancel.cancel();
-            }
+            cancel.cancel(); // also stops the microphone thread
+            session_sink.finish();
         });
     }
 }
@@ -241,10 +311,12 @@ impl Resampler {
             self.out.push((s.clamp(-1.0, 1.0) * 32767.0) as i16);
             self.pos += self.step;
         }
-        let consumed = self.pos.floor() as usize;
-        if consumed > 0 {
-            self.src.drain(..consumed.min(self.src.len()));
-            self.pos -= consumed as f64;
+        // Drop the source frames we've fully passed. The read position can run past the end of
+        // this callback's audio, so subtract only what was actually removed to keep timing exact.
+        let removed = (self.pos.floor() as usize).min(self.src.len());
+        if removed > 0 {
+            self.src.drain(..removed);
+            self.pos -= removed as f64;
         }
         let mut chunks = Vec::new();
         while self.out.len() >= CHUNK_SAMPLES {
@@ -305,7 +377,6 @@ async fn run_streaming(
                             format!("Voice disconnected: {msg}")
                         }),
                     );
-                    cancel.cancel();
                     break;
                 }
                 sink.state("connecting", Some("Reconnecting…".into()));
@@ -313,7 +384,6 @@ async fn run_streaming(
             }
         }
     }
-    sink.state("off", None);
 }
 
 async fn stream_once(
@@ -450,6 +520,36 @@ mod tests {
         // 200 ms in total → 3200 samples → 3 or 4 full chunks.
         let more = r.push(&input);
         assert!((3..=4).contains(&(chunks.len() + more.len())));
+    }
+
+    #[test]
+    fn uneven_callbacks_keep_the_rate() {
+        // 1 s of 48 kHz mono audio, delivered in odd-sized callbacks, must give ~16000 samples,
+        // the same as one big callback.
+        let input: Vec<f32> = (0..48_000)
+            .map(|i| ((i as f32) * 0.01).sin() * 0.5)
+            .collect();
+        let total = |sizes: &[usize]| {
+            let mut r = Resampler::new(48_000.0, 1);
+            let (mut n, mut at, mut k) = (0, 0, 0);
+            while at < input.len() {
+                let len = sizes[k % sizes.len()].min(input.len() - at);
+                n += r
+                    .push(&input[at..at + len])
+                    .iter()
+                    .map(|c| c.len())
+                    .sum::<usize>();
+                at += len;
+                k += 1;
+            }
+            n + r.out.len()
+        };
+        let whole = total(&[48_000]);
+        assert!((15_990..=16_000).contains(&whole), "whole={whole}");
+        for sizes in [&[128][..], &[127, 129, 64], &[441, 7, 1000]] {
+            let n = total(sizes);
+            assert!(n.abs_diff(whole) <= 1, "sizes {sizes:?}: {n} vs {whole}");
+        }
     }
 
     #[test]

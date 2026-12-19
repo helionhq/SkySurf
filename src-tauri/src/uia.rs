@@ -6,14 +6,26 @@ use crate::computer::Computer;
 
 #[cfg(windows)]
 pub fn describe_elements(computer: &Computer) -> String {
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
+    // UIA can hang on unresponsive apps; never let it stall the agent. A timed-out collection
+    // keeps its thread, so only one may be in flight: while it's stuck, skip the element list.
+    static IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+    if IN_FLIGHT.swap(true, Ordering::SeqCst) {
+        return String::new();
+    }
     let (tx, rx) = std::sync::mpsc::channel();
-    // UIA can hang on unresponsive apps; never let it stall the agent.
-    let _ = std::thread::Builder::new()
+    let spawned = std::thread::Builder::new()
         .name("skysurf-uia".into())
         .spawn(move || {
-            let _ = tx.send(collect());
+            let items = collect();
+            IN_FLIGHT.store(false, Ordering::SeqCst);
+            let _ = tx.send(items);
         });
+    if spawned.is_err() {
+        IN_FLIGHT.store(false, Ordering::SeqCst);
+        return String::new();
+    }
     let Ok(Ok(items)) = rx.recv_timeout(Duration::from_millis(1500)) else {
         return String::new();
     };

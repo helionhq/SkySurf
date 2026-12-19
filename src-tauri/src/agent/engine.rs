@@ -86,6 +86,8 @@ pub struct Engine {
     convo: Arc<tokio::sync::Mutex<Option<Convo>>>,
     last_summary: Mutex<String>,
     next_id: AtomicU64,
+    /// Bumped by `reset_conversation`; a run only puts its conversation back if this is unchanged.
+    generation: AtomicU64,
 }
 
 const STOP_PHRASES: &[&str] = &[
@@ -161,6 +163,7 @@ impl Engine {
             convo: Arc::new(tokio::sync::Mutex::new(None)),
             last_summary: Mutex::new(String::new()),
             next_id: AtomicU64::new(1),
+            generation: AtomicU64::new(0),
         })
     }
 
@@ -178,6 +181,8 @@ impl Engine {
 
     /// Forgets the conversation so the next command starts fresh.
     pub fn reset_conversation(&self) {
+        // A running task holds its conversation outside the slot; the bump stops it coming back.
+        self.generation.fetch_add(1, Ordering::SeqCst);
         if let Ok(mut c) = self.convo.try_lock() {
             *c = None;
         } else {
@@ -288,20 +293,28 @@ impl Engine {
         Submitted::Started(id)
     }
 
+    /// Everything a conversation bakes in at creation; any change forces a fresh conversation.
     fn provider_key(s: &Settings) -> String {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        s.allow_shell.hash(&mut h);
+        s.custom_instructions.hash(&mut h);
         match s.provider {
-            Provider::Gateway => format!(
-                "gw|{}|{}|{}|{}",
-                s.gateway.base_url,
-                s.gateway.model,
-                s.allow_shell,
-                s.custom_instructions.len()
-            ),
+            Provider::Gateway => {
+                s.gateway.api_key.hash(&mut h);
+                format!(
+                    "gw|{}|{}|{}|{:x}",
+                    s.gateway.base_url,
+                    s.gateway.model,
+                    s.gateway.reasoning_effort,
+                    h.finish()
+                )
+            }
             Provider::Chatgpt => format!(
-                "cg|{}|{}|{}",
+                "cg|{}|{}|{:x}",
                 s.chatgpt.model,
-                s.allow_shell,
-                s.custom_instructions.len()
+                s.chatgpt.reasoning_effort,
+                h.finish()
             ),
         }
     }
@@ -385,6 +398,7 @@ impl Engine {
         inbox: Arc<Mutex<Vec<String>>>,
         steps: &mut Vec<String>,
     ) -> Result<String> {
+        let generation = self.generation.load(Ordering::SeqCst);
         let mut slot = self.convo.lock().await;
         let reuse = slot.as_ref().is_some_and(|c| {
             c.key == Self::provider_key(settings)
@@ -402,7 +416,10 @@ impl Engine {
             )
             .await;
         convo.last_used = Instant::now();
-        *self.convo.lock().await = Some(convo);
+        let mut slot = self.convo.lock().await;
+        if self.generation.load(Ordering::SeqCst) == generation {
+            *slot = Some(convo);
+        }
         result
     }
 
@@ -419,6 +436,7 @@ impl Engine {
         steps: &mut Vec<String>,
     ) -> Result<String> {
         let computer = convo.computer.clone();
+        computer.set_cancel(cancel.clone());
         let obs = Self::observe(&computer).await?;
         let request = if source == "voice" {
             format!("(spoken) {text}")
@@ -427,7 +445,7 @@ impl Engine {
         };
         convo.session.add_user(&request, Some(&obs));
 
-        let max_steps = settings.max_steps.clamp(5, 300);
+        let max_steps = settings.max_steps.clamp(5, MAX_STEPS_LIMIT);
         for step in 1..=max_steps {
             if cancel.is_cancelled() {
                 return Ok("Stopped.".into());
@@ -450,6 +468,13 @@ impl Engine {
                 });
             }
             if turn.calls.is_empty() {
+                // The user may have added something while the model was answering: keep going.
+                let pending: Vec<String> = std::mem::take(&mut *inbox.lock());
+                if let Some(extra) = super::interjection_text(&pending) {
+                    let obs = Self::observe(&computer).await?;
+                    convo.session.add_user(&extra, Some(&obs));
+                    continue;
+                }
                 let summary = turn.text.trim();
                 return Ok(if summary.is_empty() {
                     "Done.".into()
@@ -518,10 +543,9 @@ impl Engine {
                     icon: action.icon().into(),
                 });
                 screen_changed |= action.changes_screen();
-                let exec = tokio::select! {
-                    _ = cancel.cancelled() => Err(anyhow!("stopped")),
-                    r = execute(&computer, action) => r,
-                };
+                // Not raced against Stop: `execute` honours cancellation and only returns once any
+                // input it started has stopped, so a new task can never overlap old input.
+                let exec = execute(&computer, action, cancel).await;
                 match exec {
                     Ok((text, image)) => results.push(ToolResult {
                         call_id: call.id.clone(),
@@ -547,6 +571,14 @@ impl Engine {
             }
 
             if let Some(summary) = finished {
+                let pending: Vec<String> = std::mem::take(&mut *inbox.lock());
+                if !pending.is_empty() && !cancel.is_cancelled() {
+                    // Something was added while the model was finishing: hand it back instead
+                    // of dropping it.
+                    let obs = Self::observe(&computer).await?;
+                    convo.session.add_results(&results, Some(&obs), &pending);
+                    continue;
+                }
                 convo.session.add_results(&results, None, &[]);
                 let s = summary.trim();
                 return Ok(if s.is_empty() {
@@ -580,20 +612,29 @@ impl Engine {
 async fn execute(
     computer: &Arc<Computer>,
     action: Action,
+    cancel: &CancellationToken,
 ) -> Result<(String, Option<crate::computer::Shot>)> {
+    let stopped = || anyhow!("stopped by the user");
     match action {
-        Action::OpenApp { name } => Ok((crate::platform::open_app(&name).await?, None)),
+        // Async actions can simply be dropped on Stop (the shell is killed on drop).
+        Action::OpenApp { name } => tokio::select! {
+            _ = cancel.cancelled() => Err(stopped()),
+            r = crate::platform::open_app(&name) => Ok((r?, None)),
+        },
         Action::OpenUrl { url } => Ok((crate::platform::open_url(&url)?, None)),
-        Action::RunShell { command } => Ok((
-            crate::platform::run_shell(&command, Duration::from_secs(60)).await?,
-            None,
-        )),
-        Action::Wait { secs } => {
-            tokio::time::sleep(Duration::from_secs_f64(secs)).await;
-            Ok(("Waited.".into(), None))
-        }
+        Action::RunShell { command } => tokio::select! {
+            _ = cancel.cancelled() => Err(stopped()),
+            r = crate::platform::run_shell(&command, Duration::from_secs(60)) => Ok((r?, None)),
+        },
+        Action::Wait { secs } => tokio::select! {
+            _ = cancel.cancelled() => Err(stopped()),
+            _ = tokio::time::sleep(Duration::from_secs_f64(secs)) => Ok(("Waited.".into(), None)),
+        },
         other => {
+            // Blocking input checks the computer's cancel token between steps, so awaiting the
+            // worker here returns promptly after Stop with nothing left running.
             let c = computer.clone();
+            let cancel_flag = cancel.clone();
             tokio::task::spawn_blocking(move || -> Result<(String, Option<crate::computer::Shot>)> {
                 match other {
                     Action::Click { x, y, button, count, hold } => c.click(Some((x, y)), button, count, &hold)?,
@@ -602,7 +643,7 @@ async fn execute(
                     Action::Scroll { x, y, dir, amount } => c.scroll(Some((x, y)), dir, amount, "")?,
                     Action::TypeText { text, enter } => {
                         c.type_text(&text)?;
-                        if enter {
+                        if enter && !cancel_flag.is_cancelled() {
                             std::thread::sleep(Duration::from_millis(60));
                             c.press_keys("Return", 1)?;
                         }
@@ -620,6 +661,9 @@ async fn execute(
         }
     }
 }
+
+/// Upper bound for the per-task step limit (Settings uses the same value).
+pub const MAX_STEPS_LIMIT: u32 = 400;
 
 /// First sentence-ish of a progress note, for the status pill.
 fn short_note(s: &str) -> Option<String> {

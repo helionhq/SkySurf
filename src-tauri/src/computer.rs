@@ -11,6 +11,7 @@ use parking_lot::Mutex;
 use std::io::Cursor;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio_util::sync::CancellationToken;
 
 #[derive(Clone)]
 pub struct Shot {
@@ -72,6 +73,8 @@ pub struct Computer {
     monitor_point: (i32, i32),
     enigo: Mutex<Enigo>,
     hooks: Arc<dyn InputHooks>,
+    /// Cancellation for the task currently driving this computer; input loops stop when it fires.
+    cancel: Mutex<CancellationToken>,
 }
 
 fn fit_within(w: u32, h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
@@ -127,6 +130,7 @@ impl Computer {
             monitor_point: point,
             enigo: Mutex::new(enigo),
             hooks,
+            cancel: Mutex::new(CancellationToken::new()),
         };
         // Some platforms report logical sizes; trust the real capture size when it differs.
         if let Ok(img) = monitor.capture_image() {
@@ -219,6 +223,18 @@ impl Computer {
         ))
     }
 
+    /// Binds input to a task: once `token` is cancelled, in-progress input stops at the next step.
+    pub fn set_cancel(&self, token: CancellationToken) {
+        *self.cancel.lock() = token;
+    }
+
+    fn check(&self) -> Result<()> {
+        if self.cancel.lock().is_cancelled() {
+            bail!("stopped by the user");
+        }
+        Ok(())
+    }
+
     fn glide_to(&self, x: i32, y: i32) -> Result<()> {
         let mut enigo = self.enigo.lock();
         let start = cursor_pos(&enigo).unwrap_or((x, y));
@@ -226,6 +242,7 @@ impl Computer {
         // A short visible glide so the user can follow the cursor, capped to stay fast.
         let steps = ((dist / 40.0).ceil() as i32).clamp(1, 14);
         for i in 1..=steps {
+            self.check()?;
             let t = i as f64 / steps as f64;
             let ease = 1.0 - (1.0 - t).powi(3);
             let px = start.0 as f64 + (x - start.0) as f64 * ease;
@@ -264,10 +281,9 @@ impl Computer {
                 self.glide_to(sx, sy)?;
                 std::thread::sleep(Duration::from_millis(40));
             }
+            self.check()?;
             let mut enigo = self.enigo.lock();
-            for m in &mods {
-                enigo.key(*m, Direction::Press).map_err(input_err)?;
-            }
+            press_mods(&mut enigo, &mods)?;
             let btn = match button {
                 MouseBtn::Left => Button::Left,
                 MouseBtn::Right => Button::Right,
@@ -277,15 +293,17 @@ impl Computer {
             for i in 0..count.clamp(1, 3) {
                 if i > 0 {
                     std::thread::sleep(Duration::from_millis(45));
+                    if let Err(e) = self.check() {
+                        res = Err(e);
+                        break;
+                    }
                 }
                 if let Err(e) = enigo.button(btn, Direction::Click) {
                     res = Err(input_err(e));
                     break;
                 }
             }
-            for m in mods.iter().rev() {
-                let _ = enigo.key(*m, Direction::Release);
-            }
+            release_mods(&mut enigo, &mods);
             res
         })
     }
@@ -298,32 +316,34 @@ impl Computer {
             self.glide_to(fx, fy)?;
             {
                 let mut enigo = self.enigo.lock();
-                for m in &mods {
-                    enigo.key(*m, Direction::Press).map_err(input_err)?;
+                press_mods(&mut enigo, &mods)?;
+                if let Err(e) = enigo.button(Button::Left, Direction::Press) {
+                    release_mods(&mut enigo, &mods);
+                    return Err(input_err(e));
                 }
-                enigo
-                    .button(Button::Left, Direction::Press)
-                    .map_err(input_err)?;
             }
-            std::thread::sleep(Duration::from_millis(80));
-            // Move in small steps so apps register a drag rather than a jump.
-            let steps = 20;
-            for i in 1..=steps {
-                let t = i as f64 / steps as f64;
-                let px = fx as f64 + (tx - fx) as f64 * t;
-                let py = fy as f64 + (ty - fy) as f64 * t;
-                set_cursor(&mut self.enigo.lock(), px.round() as i32, py.round() as i32)?;
-                std::thread::sleep(Duration::from_millis(15));
-            }
-            std::thread::sleep(Duration::from_millis(80));
+            // Move in small steps so apps register a drag rather than a jump. Whatever happens
+            // (input error or Stop), the button and modifiers are always released afterwards.
+            let moved = (|| -> Result<()> {
+                std::thread::sleep(Duration::from_millis(80));
+                let steps = 20;
+                for i in 1..=steps {
+                    self.check()?;
+                    let t = i as f64 / steps as f64;
+                    let px = fx as f64 + (tx - fx) as f64 * t;
+                    let py = fy as f64 + (ty - fy) as f64 * t;
+                    set_cursor(&mut self.enigo.lock(), px.round() as i32, py.round() as i32)?;
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+                std::thread::sleep(Duration::from_millis(80));
+                Ok(())
+            })();
             let mut enigo = self.enigo.lock();
-            let res = enigo
+            let released = enigo
                 .button(Button::Left, Direction::Release)
                 .map_err(input_err);
-            for m in mods.iter().rev() {
-                let _ = enigo.key(*m, Direction::Release);
-            }
-            res
+            release_mods(&mut enigo, &mods);
+            moved.and(released)
         })
     }
 
@@ -340,10 +360,9 @@ impl Computer {
                 let (sx, sy) = self.to_screen(x, y);
                 self.glide_to(sx, sy)?;
             }
+            self.check()?;
             let mut enigo = self.enigo.lock();
-            for m in &mods {
-                enigo.key(*m, Direction::Press).map_err(input_err)?;
-            }
+            press_mods(&mut enigo, &mods)?;
             let amount = amount.clamp(1, 50);
             let (len, axis) = match dir {
                 ScrollDir::Down => (amount, Axis::Vertical),
@@ -352,9 +371,7 @@ impl Computer {
                 ScrollDir::Left => (-amount, Axis::Horizontal),
             };
             let res = enigo.scroll(len, axis).map_err(input_err);
-            for m in mods.iter().rev() {
-                let _ = enigo.key(*m, Direction::Release);
-            }
+            release_mods(&mut enigo, &mods);
             res
         })
     }
@@ -363,6 +380,7 @@ impl Computer {
         let mut enigo = self.enigo.lock();
         let normalized = text.replace("\r\n", "\n");
         for (i, line) in normalized.split('\n').enumerate() {
+            self.check()?;
             if i > 0 {
                 enigo
                     .key(enigo::Key::Return, Direction::Click)
@@ -371,7 +389,8 @@ impl Computer {
             }
             // Chunk long text so slow apps keep up.
             let chars: Vec<char> = line.chars().collect();
-            for chunk in chars.chunks(64) {
+            for chunk in chars.chunks(16) {
+                self.check()?;
                 let s: String = chunk.iter().collect();
                 if !s.is_empty() {
                     enigo.text(&s).map_err(input_err)?;
@@ -387,6 +406,7 @@ impl Computer {
         let keys = parse_combo(combo)?;
         let mut enigo = self.enigo.lock();
         for i in 0..repeat.clamp(1, 100) {
+            self.check()?;
             if i > 0 {
                 std::thread::sleep(Duration::from_millis(30));
             }
@@ -404,14 +424,27 @@ fn press_chord(enigo: &mut Enigo, keys: &[enigo::Key]) -> Result<()> {
     let (last, mods) = keys
         .split_last()
         .ok_or_else(|| anyhow!("empty key combination"))?;
-    for m in mods {
-        enigo.key(*m, Direction::Press).map_err(input_err)?;
-    }
+    press_mods(enigo, mods)?;
     let res = enigo.key(*last, Direction::Click).map_err(input_err);
+    release_mods(enigo, mods);
+    res
+}
+
+/// Presses modifiers in order. If one fails, releases the ones already down before returning.
+fn press_mods(enigo: &mut Enigo, mods: &[enigo::Key]) -> Result<()> {
+    for (i, m) in mods.iter().enumerate() {
+        if let Err(e) = enigo.key(*m, Direction::Press) {
+            release_mods(enigo, &mods[..i]);
+            return Err(input_err(e));
+        }
+    }
+    Ok(())
+}
+
+fn release_mods(enigo: &mut Enigo, mods: &[enigo::Key]) {
     for m in mods.iter().rev() {
         let _ = enigo.key(*m, Direction::Release);
     }
-    res
 }
 
 #[cfg(windows)]

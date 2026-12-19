@@ -122,12 +122,9 @@ fn auth_from_tokens(v: &Value, previous_email: &str) -> Result<ChatgptAuth> {
 }
 
 /// Refreshes the token if it expires within five minutes. Returns true if it changed.
-pub async fn ensure_fresh(auth: &mut ChatgptAuth) -> Result<bool> {
-    if auth.expires - now_ms() > 5 * 60 * 1000 {
-        return Ok(false);
-    }
-    refresh(auth).await?;
-    Ok(true)
+/// True when the access token expires within five minutes.
+pub fn needs_refresh(auth: &ChatgptAuth) -> bool {
+    auth.expires - now_ms() <= 5 * 60 * 1000
 }
 
 pub async fn refresh(auth: &mut ChatgptAuth) -> Result<()> {

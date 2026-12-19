@@ -56,6 +56,19 @@ jobs:
           if (-not [string]::IsNullOrWhiteSpace($env:INPUT_TAG)) {
             $tag = $env:INPUT_TAG.Trim()
             $pre = "false"
+            # An existing tag must point at the commit being built, or the installers would be
+            # published under a tag whose source doesn't match them.
+            $headSha = (git rev-parse HEAD).Trim()
+            $tagSha = git rev-parse --verify --quiet "refs/tags/$tag^{commit}" 2>$null
+            $revExit = $LASTEXITCODE
+            if ($revExit -eq 0 -and -not [string]::IsNullOrWhiteSpace($tagSha)) {
+              if ($tagSha.Trim() -ne $headSha) {
+                throw "Tag '$tag' already points to $($tagSha.Trim()), not HEAD ($headSha). Run the workflow on that tag or pick a new one."
+              }
+            } elseif ($revExit -ne 1) {
+              throw "Unexpected git error while checking tag '$tag' (exit code $revExit)."
+            }
+            $global:LASTEXITCODE = 0
           } elseif ($env:REF_TYPE -eq "tag") {
             $tag = $env:REF_NAME
             $pre = "false"
