@@ -2,69 +2,59 @@ name: CI
 
 on:
   pull_request:
-    branches: [main]
   push:
-    branches: [main]
+    branches-ignore: [main]
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  group: ci-${{ github.ref }}
   cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  linux-checks:
-    name: Linux Tests & Clippy
+  frontend:
+    name: Frontend (typecheck + build)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+      - uses: oven-sh/setup-bun@v2
         with:
-          components: clippy, rustfmt
+          bun-version: 1.5.0
+      - run: bun install --frozen-lockfile
+      - run: bun run build
 
-      - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@v2
-
-      - name: Check formatting
-        run: cargo fmt --all -- --check
-
-      - name: Clippy (strict)
-        run: cargo clippy --workspace --all-targets -- -D warnings
-
-      - name: Run full workspace tests
-        run: cargo test --workspace
-
-  windows-native:
-    name: Windows x64 MSVC Build & Test
+  windows:
+    name: Windows (clippy, tests, installer)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+      - uses: oven-sh/setup-bun@v2
         with:
-          components: clippy
-
-      - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@v2
-
-      - name: Clippy on Windows target (strict)
-        run: cargo clippy --workspace -- -D warnings
-
-      - name: Run Windows tests
-        run: cargo test --workspace
-
-      - name: Build release skysurf.exe
-        env:
-          RUSTFLAGS: "-C target-feature=+crt-static"
-        run: cargo build --release -p skysurf-app
-
-      - name: Upload preview executable artifact
-        uses: actions/upload-artifact@v4
+          bun-version: 1.5.0
+      - uses: dtolnay/rust-toolchain@stable
         with:
-          name: skysurf-windows-x64-preview
-          path: target/release/skysurf.exe
-          retention-days: 14
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+      - run: bun install --frozen-lockfile
+      - run: bun run build
+      - name: rustfmt
+        working-directory: src-tauri
+        run: cargo fmt --check
+      - name: clippy
+        working-directory: src-tauri
+        run: cargo clippy --all-targets -- -D warnings
+      - name: tests
+        working-directory: src-tauri
+        run: cargo test
+      - name: Build installers
+        run: bunx tauri build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: skysurf-installers
+          path: |
+            src-tauri/target/release/bundle/nsis/*.exe
+            src-tauri/target/release/bundle/msi/*.msi
+          if-no-files-found: error

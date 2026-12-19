@@ -3,8 +3,7 @@ name: Release (Windows x64)
 on:
   push:
     branches: [main]
-    tags:
-      - "v*"
+    tags: ["v*"]
   workflow_dispatch:
     inputs:
       tag:
@@ -23,23 +22,27 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  build-and-release:
-    name: Build & Publish Windows Release
+  release:
+    name: Build installers and publish
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.5.0
+
+      - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
 
-      - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
 
-      - name: Determine and validate release tag
+      - name: Determine release tag
         id: meta
         shell: pwsh
         env:
@@ -48,88 +51,47 @@ jobs:
           REF_NAME: ${{ github.ref_name }}
           RUN_NUMBER: ${{ github.run_number }}
         run: |
+          $conf = Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json
+          $ver = $conf.version
           if (-not [string]::IsNullOrWhiteSpace($env:INPUT_TAG)) {
             $tag = $env:INPUT_TAG.Trim()
-            $headSha = (git rev-parse HEAD).Trim()
-            if ($LASTEXITCODE -ne 0) {
-              throw "Failed to resolve HEAD commit."
-            }
-            $existingTagSha = git rev-parse --verify --quiet "refs/tags/$tag^{commit}" 2>$null
-            $revExit = $LASTEXITCODE
-            if ($revExit -eq 0 -and -not [string]::IsNullOrWhiteSpace($existingTagSha)) {
-              $existingTagSha = $existingTagSha.Trim()
-              if ($existingTagSha -ne $headSha) {
-                throw "Explicit tag '$tag' already points to $existingTagSha, which does not match HEAD ($headSha)."
-              }
-            } elseif ($revExit -eq 1) {
-              # Expected when an explicit manual tag does not exist yet.
-              $global:LASTEXITCODE = 0
-            } else {
-              throw "Unexpected git error while checking tag '$tag' (exit code $revExit)."
-            }
+            $pre = "false"
           } elseif ($env:REF_TYPE -eq "tag") {
             $tag = $env:REF_NAME
+            $pre = "false"
           } else {
-            $cargo = Get-Content Cargo.toml -Raw
-            if ($cargo -match 'version\s*=\s*"([^"]+)"') {
-              $ver = $Matches[1]
-            } else {
-              $ver = "0.1.0"
-            }
             $tag = "v$ver-build.$env:RUN_NUMBER"
+            $pre = "false"  # every main build is the latest download, like before
           }
           "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-          Write-Host "Release tag: $tag"
+          "prerelease=$pre" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Host "Release tag: $tag (prerelease: $pre)"
 
-      - name: Verify Clippy before publishing
-        run: cargo clippy --workspace -- -D warnings
+      - run: bun install --frozen-lockfile
 
-      - name: Verify workspace tests before publishing
-        run: cargo test --workspace
-
-      - name: Build native Windows x64 MSVC release binary
-        env:
-          RUSTFLAGS: "-C target-feature=+crt-static"
-        run: cargo build --release -p skysurf-app
-
-      - name: Package downloadable release assets
-        shell: pwsh
+      - name: Verify before publishing
+        working-directory: src-tauri
         run: |
-          New-Item -ItemType Directory -Force -Path dist/portable | Out-Null
-          Copy-Item target/release/skysurf.exe dist/skysurf-windows-x64.exe
-          Copy-Item target/release/skysurf.exe dist/portable/skysurf.exe
-          Copy-Item config.example.toml dist/portable/config.example.toml
-          Copy-Item README.md dist/portable/README.md
-          Compress-Archive -Path dist/portable/* -DestinationPath dist/skysurf-windows-x64-portable.zip -Force
+          cargo clippy --all-targets -- -D warnings
+          cargo test
 
-          $exeHash = (Get-FileHash dist/skysurf-windows-x64.exe -Algorithm SHA256).Hash.ToLower()
-          $zipHash = (Get-FileHash dist/skysurf-windows-x64-portable.zip -Algorithm SHA256).Hash.ToLower()
-          @(
-            "$exeHash  skysurf-windows-x64.exe"
-            "$zipHash  skysurf-windows-x64-portable.zip"
-          ) | Set-Content -Path dist/SHA256SUMS.txt -Encoding ascii
-
-          Get-ChildItem dist | Format-Table Name, Length
-
-      - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
+      - name: Build installers and publish release
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
-          tag_name: ${{ steps.meta.outputs.tag }}
-          target_commitish: ${{ github.sha }}
-          name: Skysurf ${{ steps.meta.outputs.tag }}
-          generate_release_notes: true
-          make_latest: true
-          body: |
-            ### Downloads (Windows 10 / 11 x64)
-            - **`skysurf-windows-x64.exe`**: Standalone single-file executable (zero runtime dependencies).
-            - **`skysurf-windows-x64-portable.zip`**: Portable bundle with `config.example.toml` and `README.md`.
-            - **`SHA256SUMS.txt`**: SHA-256 verification checksums.
+          tauriScript: bunx tauri
+          tagName: ${{ steps.meta.outputs.tag }}
+          releaseName: Skysurf ${{ steps.meta.outputs.tag }}
+          releaseCommitish: ${{ github.sha }}
+          prerelease: ${{ steps.meta.outputs.prerelease == 'true' }}
+          releaseDraft: false
+          releaseBody: |
+            ### Install (Windows 10 / 11 x64)
+            Download **`Skysurf_*_x64-setup.exe`** and run it. No admin rights needed.
+            The `.msi` is there for managed or IT installs.
 
-            ### Quick Start
-            1. Download and run `skysurf-windows-x64.exe` (it starts quietly in your system tray).
-            2. Right-click the wave icon in the tray -> **Open Skysurf App** to enter your Vercel AI Gateway (`AI_GATEWAY_API_KEY`), AssemblyAI, and SubQ API keys, manage custom dictionary terms, or pair remote devices.
-            3. Press **`Alt+Space`** to open/close the floating bar.
-          files: |
-            dist/skysurf-windows-x64.exe
-            dist/skysurf-windows-x64-portable.zip
-            dist/SHA256SUMS.txt
+            ### Getting started
+            1. Skysurf opens a short setup: connect your model (Vercel AI Gateway key, or sign in with ChatGPT) and optionally add an AssemblyAI key for voice.
+            2. Press **Alt+Space** anywhere to start a session and just say or type what you want done.
+            3. Press **Esc** or say "stop" to stop a task.

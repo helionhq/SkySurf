@@ -1,0 +1,54 @@
+[package]
+name = "skysurf"
+version = "0.2.0"
+description = "An AI agent that uses your computer for you"
+edition = "2021"
+rust-version = "1.85"
+
+[lib]
+name = "skysurf"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[dependencies]
+anyhow = "1.0.105"
+base64 = "0.23.1"
+chrono = "0.4.46"
+cpal = "0.18.2"
+enigo = "0.6.1"
+futures-util = "0.3.34"
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png"] }
+parking_lot = "0.13.0"
+rand = "0.10.5"
+reqwest = { version = "0.13.5", default-features = false, features = ["json", "form", "gzip", "stream", "http2", "charset", "system-proxy", "rustls-no-provider"] }
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sha2 = "0.11.3"
+tauri = { version = "2.13.1", features = ["tray-icon", "image-png"] }
+tauri-plugin-autostart = "2.7.0"
+tauri-plugin-global-shortcut = "2.4.1"
+tauri-plugin-opener = "2.7.3"
+tauri-plugin-single-instance = "2.5.5"
+thiserror = "2.0.21"
+tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "sync", "time", "process", "io-util"] }
+tokio-tungstenite = { version = "0.30.0", features = ["rustls-tls-webpki-roots"] }
+tokio-util = "0.7.20"
+toml = "1.2.3"
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter", "fmt"] }
+uuid = { version = "1.29.3", features = ["v4"] }
+xcap = "0.10.2"
+
+[build-dependencies]
+tauri-build = "2.8.1"
+
+[target."cfg(windows)".dependencies]
+uiautomation = "0.26.0"
+windows = { version = "0.101.0", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_Threading", "Win32_Graphics_Gdi", "Win32_UI_HiDpi", "Win32_System_LibraryLoader", "Win32_System_Registry", "Win32_UI_Accessibility"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"
