@@ -58,6 +58,8 @@ jobs:
         run: cargo test --workspace
 
       - name: Build release skysurf.exe
+        env:
+          RUSTFLAGS: "-C target-feature=+crt-static"
         run: cargo build --release -p skysurf-app
 
       - name: Upload preview executable artifact

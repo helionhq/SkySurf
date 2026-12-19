@@ -2,8 +2,10 @@
 //!
 //! Runs on a dedicated MTA thread (UIA COM objects are not `Send`), fetches properties in bulk
 //! via a cache request (one cross-process call per tree level), and stops at depth 6, 80
-//! interactive controls, or a hard 45 ms budget — whichever comes first.
+//! interactive controls, 400 visited nodes, or a 45 ms traversal budget (checked on every node;
+//! individual COM calls remain bounded by the 250 ms UIA transaction timeout).
 
+use crate::util::hwnd_from;
 use anyhow::{anyhow, Result};
 use skysurf_core::{CoordMapper, Rect, UiElement};
 use std::collections::VecDeque;
@@ -25,6 +27,7 @@ use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThre
 
 const MAX_DEPTH: u32 = 6;
 const MAX_ELEMENTS: usize = 80;
+const MAX_VISITED: usize = 400;
 const BUDGET: Duration = Duration::from_millis(45);
 
 /// Maps an interactive UIA control type id to a compact role name (`None` = not interactive).
@@ -85,21 +88,34 @@ impl Walker {
         }
     }
 
-    fn walk(&self, capture_bounds: Rect) -> Vec<UiElement> {
+    fn walk(&self, capture_bounds: Rect, expected_hwnd: Option<u64>) -> Vec<UiElement> {
         let started = Instant::now();
         let mut out = Vec::new();
-        let root = unsafe {
+        let (target_hwnd, root) = unsafe {
             let fg = GetForegroundWindow();
             if fg.is_invalid() {
                 return out;
             }
+            let target = match expected_hwnd {
+                Some(exp) if exp != 0 => {
+                    let expected = hwnd_from(exp as isize);
+                    if fg != expected {
+                        tracing::debug!(
+                            "UIA skipped: foreground window changed since screenshot capture"
+                        );
+                        return out;
+                    }
+                    expected
+                }
+                _ => fg,
+            };
             let mut pid = 0u32;
-            GetWindowThreadProcessId(fg, Some(&mut pid));
+            GetWindowThreadProcessId(target, Some(&mut pid));
             if pid == GetCurrentProcessId() {
                 return out; // never walk Skysurf's own HUD/settings window
             }
-            match self.automation.ElementFromHandle(fg) {
-                Ok(e) => e,
+            match self.automation.ElementFromHandle(target) {
+                Ok(e) => (target, e),
                 Err(e) => {
                     tracing::debug!("UIA ElementFromHandle failed: {e}");
                     return out;
@@ -109,8 +125,9 @@ impl Walker {
         let mapper = CoordMapper::single_monitor(capture_bounds);
         let mut queue: VecDeque<(IUIAutomationElement, u32)> = VecDeque::new();
         queue.push_back((root, 0));
+        let mut visited = 0usize;
         while let Some((node, depth)) = queue.pop_front() {
-            if out.len() >= MAX_ELEMENTS || started.elapsed() >= BUDGET {
+            if out.len() >= MAX_ELEMENTS || visited >= MAX_VISITED || started.elapsed() >= BUDGET {
                 break;
             }
             let children = match unsafe {
@@ -121,22 +138,30 @@ impl Walker {
             };
             let len = unsafe { children.Length() }.unwrap_or(0);
             for i in 0..len {
-                if out.len() >= MAX_ELEMENTS {
+                if out.len() >= MAX_ELEMENTS
+                    || visited >= MAX_VISITED
+                    || started.elapsed() >= BUDGET
+                {
                     break;
                 }
+                visited += 1;
                 let Ok(child) = (unsafe { children.GetElement(i) }) else {
                     continue;
                 };
                 if let Some(el) = self.describe(&child, &mapper, capture_bounds, out.len() + 1) {
                     out.push(el);
                 }
-                if depth + 1 < MAX_DEPTH {
+                if depth + 1 < MAX_DEPTH && queue.len() < MAX_VISITED {
                     queue.push_back((child, depth + 1));
                 }
             }
         }
+        if expected_hwnd.is_some() && unsafe { GetForegroundWindow() } != target_hwnd {
+            tracing::debug!("UIA discarded: foreground window changed during traversal");
+            return Vec::new();
+        }
         tracing::trace!(
-            "UIA walk: {} elements in {} ms",
+            "UIA walk: {} elements ({visited} visited) in {} ms",
             out.len(),
             started.elapsed().as_millis()
         );
@@ -207,6 +232,7 @@ impl Walker {
 
 struct UiaRequest {
     bounds: Rect,
+    expected_hwnd: Option<u64>,
     reply: tokio::sync::oneshot::Sender<Vec<UiElement>>,
 }
 
@@ -237,16 +263,23 @@ impl UiaWorker {
     }
 
     /// Returns interactive elements of the foreground window (empty on any failure/timeout).
-    pub async fn capture(&self, bounds: Rect) -> Vec<UiElement> {
+    pub async fn capture(&self, bounds: Rect, expected_hwnd: Option<u64>) -> Vec<UiElement> {
         let (reply, rx) = tokio::sync::oneshot::channel();
         let Ok(tx) = self.sender() else {
             return Vec::new();
         };
-        if tx.send(UiaRequest { bounds, reply }).is_err() {
+        if tx
+            .send(UiaRequest {
+                bounds,
+                expected_hwnd,
+                reply,
+            })
+            .is_err()
+        {
             *self.tx.lock() = None;
             return Vec::new();
         }
-        // The walker self-limits to 45 ms; this outer bound only guards against hung COM calls.
+        // The walker enforces a 45 ms traversal budget; this outer bound guards against hung COM calls.
         match tokio::time::timeout(Duration::from_millis(600), rx).await {
             Ok(Ok(v)) => v,
             _ => Vec::new(),
@@ -260,6 +293,9 @@ fn uia_thread(rx: mpsc::Receiver<UiaRequest>) {
     }
     let mut walker: Option<Walker> = None;
     while let Ok(req) = rx.recv() {
+        if req.reply.is_closed() {
+            continue;
+        }
         if walker.is_none() {
             match Walker::new() {
                 Ok(w) => walker = Some(w),
@@ -268,7 +304,7 @@ fn uia_thread(rx: mpsc::Receiver<UiaRequest>) {
         }
         let elements = walker
             .as_ref()
-            .map(|w| w.walk(req.bounds))
+            .map(|w| w.walk(req.bounds, req.expected_hwnd))
             .unwrap_or_default();
         let _ = req.reply.send(elements);
     }

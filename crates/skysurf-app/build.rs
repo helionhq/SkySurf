@@ -17,6 +17,7 @@ fn main() {
     let rc_path = manifest_dir.join("resources").join("skysurf.rc");
 
     if target_env == "gnu" {
+        println!("cargo:rerun-if-env-changed=WINDRES");
         let obj_path = out_dir.join("skysurf_res.o");
         let windres =
             env::var("WINDRES").unwrap_or_else(|_| "x86_64-w64-mingw32-windres".to_string());

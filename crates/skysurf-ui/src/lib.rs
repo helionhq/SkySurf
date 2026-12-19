@@ -94,7 +94,9 @@ impl SkysurfRenderer {
         canvas::render_overlay(&self.text, overlay, width, height, dpi_scale)
     }
 
-    /// Renders a square `size × size` tray icon for `state`.
+    /// Renders a square tray icon for `state`.
+    /// The requested `size` is clamped to `1..=1024`, so the returned bitmap's `width` and
+    /// `height` may differ from `size` when out of range.
     pub fn render_tray_icon(&self, state: skysurf_core::TrayState, size: u32) -> RenderedSurface {
         tray_icon::render_tray(state, size)
     }

@@ -16,7 +16,9 @@ pub mod tools;
 #[cfg(test)]
 pub(crate) mod test_support;
 
-pub use assemblyai::{parse_assemblyai_message, AssemblyAiClient, VoiceEvent, VoiceSessionHandle};
+pub use assemblyai::{
+    parse_assemblyai_message, AssemblyAiClient, VoiceControlHandle, VoiceEvent, VoiceSessionHandle,
+};
 pub use error::AiError;
 pub use experiential::{
     is_vision_unsupported_error, parse_chat_response, ChatMessage, ChatRole, ContentPart,

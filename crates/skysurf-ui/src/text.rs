@@ -153,8 +153,14 @@ impl TextEngine {
             Glyph { metrics, coverage }
         } else if let Some(g) = synthesize(ch, size, kind == FontKind::Bold) {
             g
+        } else if !ch.is_whitespace() {
+            // Unmapped non-whitespace codepoint (e.g. CJK or emoji): draw a visible replacement
+            // glyph rather than blank space so typed or received characters never disappear.
+            synthesize_replacement_glyph(size, kind == FontKind::Bold).unwrap_or_else(|| {
+                let (metrics, coverage) = f.get(kind).rasterize('?', size);
+                Glyph { metrics, coverage }
+            })
         } else {
-            // Unknown symbol (e.g. emoji): render as a blank space rather than a tofu box.
             let (metrics, _) = f.get(kind).rasterize(' ', size);
             Glyph {
                 metrics,
@@ -259,6 +265,9 @@ impl TextEngine {
             return clean;
         }
         let ell_w = self.glyph(kind, px, ELLIPSIS).metrics.advance_width;
+        if ell_w > max_w {
+            return String::new();
+        }
         let budget = max_w - ell_w;
         let mut w = 0.0;
         let mut kept: Vec<char> = Vec::new();
@@ -275,6 +284,54 @@ impl TextEngine {
         out.push(ELLIPSIS);
         out.push_str(tail.trim_start());
         out
+    }
+
+    /// Keeps both the beginning and end of `text` visible with a middle `…` when it overflows
+    /// (used for security confirmation prompts so command targets at the end are never hidden).
+    pub fn ellipsize_middle(&self, kind: FontKind, px: f32, text: &str, max_w: f32) -> String {
+        let clean: String = text.chars().map(sanitize).collect();
+        let clean = clean.trim();
+        if max_w <= 0.0 {
+            return String::new();
+        }
+        if self.measure(kind, px, clean) <= max_w {
+            return clean.to_string();
+        }
+        let ell_w = self.glyph(kind, px, ELLIPSIS).metrics.advance_width;
+        if ell_w > max_w {
+            return String::new();
+        }
+        let budget = max_w - ell_w;
+        // Allocate ~45% to the head (action/command verb) and ~55% to the tail (target path/args).
+        let head_budget = budget * 0.45;
+        let tail_budget = budget - head_budget;
+        let mut head = String::new();
+        let mut hw = 0.0;
+        let mut prev: Option<char> = None;
+        for ch in clean.chars() {
+            let mut adv = self.glyph(kind, px, ch).metrics.advance_width;
+            if let Some(p) = prev {
+                adv += self.kern(kind, px, p, ch);
+            }
+            if hw + adv > head_budget {
+                break;
+            }
+            hw += adv;
+            head.push(ch);
+            prev = Some(ch);
+        }
+        let mut tail_chars = Vec::new();
+        let mut tw = 0.0;
+        for ch in clean.chars().rev() {
+            let adv = self.glyph(kind, px, ch).metrics.advance_width;
+            if tw + adv > tail_budget {
+                break;
+            }
+            tw += adv;
+            tail_chars.push(ch);
+        }
+        let tail: String = tail_chars.into_iter().rev().collect();
+        format!("{}{ELLIPSIS}{}", head.trim_end(), tail.trim_start())
     }
 
     /// Greedy word wrap into at most `max_lines` lines, each no wider than `max_w`.
@@ -296,6 +353,17 @@ impl TextEngine {
         for (p_idx, para) in paragraphs.iter().enumerate() {
             let words: Vec<&str> = para.split_whitespace().collect();
             if words.is_empty() {
+                // Preserve intentional blank lines between non-empty paragraphs (e.g. `First\n\nSecond`).
+                let has_more = paragraphs[p_idx + 1..].iter().any(|p| !p.trim().is_empty());
+                if !lines.is_empty() && has_more {
+                    if lines.len() + 1 == max_lines {
+                        if let Some(last) = lines.last_mut() {
+                            *last = self.ellipsize(kind, px, &format!("{last}..."), max_w);
+                        }
+                        return lines;
+                    }
+                    lines.push(String::new());
+                }
                 continue;
             }
             let mut current = String::new();
@@ -561,6 +629,44 @@ fn synthesize(ch: char, px: f32, bold: bool) -> Option<Glyph> {
         width: w as usize,
         height: h as usize,
         advance_width: w + px * 0.14,
+        ..Metrics::default()
+    };
+    Some(Glyph { metrics, coverage })
+}
+
+/// Renders a crisp, minimal rounded replacement box for characters missing from the embedded
+/// font set (e.g. CJK or emoji) so text typed in the composer stays visibly represented.
+fn synthesize_replacement_glyph(px: f32, bold: bool) -> Option<Glyph> {
+    let w = (px * 0.56).ceil().max(4.0);
+    let h = (px * 0.72).ceil().max(5.0);
+    let mut pm = Pixmap::new(w as u32, h as u32)?;
+    let sw = (px * if bold { 0.11 } else { 0.09 }).max(1.0);
+    let pad = sw * 0.7;
+    let rw = (w - pad * 2.0).max(1.0);
+    let rh = (h - pad * 2.0).max(1.0);
+    let r = (px * 0.10).min(rw * 0.35).min(rh * 0.35);
+    let path = crate::draw::rounded_rect(pad, pad, rw, rh, r)?;
+    let mut paint = tiny_skia::Paint::default();
+    paint.set_color_rgba8(255, 255, 255, 255);
+    paint.anti_alias = true;
+    let stroke = tiny_skia::Stroke {
+        width: sw,
+        ..tiny_skia::Stroke::default()
+    };
+    pm.stroke_path(
+        &path,
+        &paint,
+        &stroke,
+        tiny_skia::Transform::identity(),
+        None,
+    );
+    let coverage: Vec<u8> = pm.pixels().iter().map(|p| p.alpha()).collect();
+    let metrics = Metrics {
+        xmin: (px * 0.08).round() as i32,
+        ymin: 0,
+        width: w as usize,
+        height: h as usize,
+        advance_width: w + px * 0.16,
         ..Metrics::default()
     };
     Some(Glyph { metrics, coverage })

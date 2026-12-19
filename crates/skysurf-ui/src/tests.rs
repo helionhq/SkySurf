@@ -4,7 +4,6 @@ use skysurf_core::{
     CursorVisualState, DragTrail, HudHitAction, HudPhase, HudState, MouseButton, OverlayState,
     RectF, RiskLevel, ToolCallBadge, TrayState,
 };
-use std::path::PathBuf;
 
 const ALL_PHASES: [HudPhase; 9] = [
     HudPhase::Listening,
@@ -18,12 +17,12 @@ const ALL_PHASES: [HudPhase; 9] = [
     HudPhase::Error,
 ];
 
-/// Writes `surface` to `/tmp/skysurf-ui-test/<name>.png` when `SKYSURF_WRITE_TEST_PNGS=1`.
+/// Writes `surface` to `<temp_dir>/skysurf-ui-test/<name>.png` when `SKYSURF_WRITE_TEST_PNGS=1`.
 fn maybe_save_png(surface: &RenderedSurface, name: &str) {
     if std::env::var("SKYSURF_WRITE_TEST_PNGS").ok().as_deref() != Some("1") {
         return;
     }
-    let dir = PathBuf::from("/tmp/skysurf-ui-test");
+    let dir = std::env::temp_dir().join("skysurf-ui-test");
     surface
         .save_png(&dir.join(format!("{name}.png")))
         .expect("failed to save test PNG");
@@ -95,6 +94,7 @@ fn sample_state(phase: HudPhase) -> HudState {
         HudPhase::Confirming => {
             st.confirm = Some(ConfirmPrompt {
                 id: "c1".into(),
+                prompt_id: 7,
                 summary: "Run `Remove-Item -Recurse C:\\Temp\\build`".into(),
                 reason: "Deletes files on disk. This cannot be undone.".into(),
                 risk: RiskLevel::High,
@@ -235,8 +235,22 @@ fn hud_hit_actions_match_phase() {
         a(HudPhase::Paused),
         vec![OpenTextInput, PauseOrResume, Stop]
     );
-    // Safety checkpoint: only the two decisions are clickable.
-    assert_eq!(a(HudPhase::Confirming), vec![DenyConfirm, AllowConfirm]);
+    // Safety checkpoint: only the two decisions are clickable and carry the prompt ID.
+    assert_eq!(
+        a(HudPhase::Confirming),
+        vec![DenyConfirm(7), AllowConfirm(7)]
+    );
+
+    // Confirmation text stays visible even if the user had a draft or text focus active.
+    let mut conf_with_draft = sample_state(HudPhase::Confirming);
+    conf_with_draft.text_input = "draft text".into();
+    conf_with_draft.text_focused = true;
+    let conf_plain = sample_state(HudPhase::Confirming);
+    assert_eq!(
+        r.render_hud_pill(&conf_with_draft, 1.0).surface.bgra,
+        r.render_hud_pill(&conf_plain, 1.0).surface.bgra,
+        "confirmation summary must take priority over draft text or text focus"
+    );
 
     // Typing while busy swaps Stop for the white Send button.
     let mut st = sample_state(HudPhase::Thinking);
@@ -345,7 +359,7 @@ fn one_capsule_size_for_every_phase() {
         let pill_w = out.logical_width as f32 - 2.0 * HUD_SHADOW_MARGIN;
         assert_eq!(pill_h, HUD_HEIGHT, "{phase:?}");
         if phase == HudPhase::Confirming {
-            assert!((460.0..=540.0).contains(&pill_w), "confirm width {pill_w}");
+            assert!((460.0..=680.0).contains(&pill_w), "confirm width {pill_w}");
         } else {
             assert_eq!(pill_w, 460.0, "{phase:?}");
         }
@@ -881,9 +895,22 @@ fn text_engine_measures_truncates_and_caches() {
             "missing glyph {ch}"
         );
     }
-    // Unknown symbols degrade to blank space instead of tofu boxes.
-    let emoji = t.glyph(text::FontKind::Regular, 14.0, '🚀');
-    assert!(emoji.coverage.iter().all(|&c| c == 0));
+    // Preserve intentional blank lines between non-empty paragraphs.
+    let blank = t.wrap(text::FontKind::Regular, 13.0, "First\n\nSecond", 400.0, 5);
+    assert_eq!(blank, vec!["First", "", "Second"]);
+    // ellipsize_start returns empty when even the ellipsis exceeds max_w.
+    assert_eq!(
+        t.ellipsize_start(text::FontKind::Regular, 14.0, "……", 1.0),
+        ""
+    );
+    // Unmapped non-whitespace codepoints (e.g. CJK/emoji) render a visible replacement glyph, not blank space.
+    for ch in ['中', '文', '🚀'] {
+        let g = t.glyph(text::FontKind::Regular, 14.0, ch);
+        assert!(
+            g.coverage.iter().any(|&c| c > 0),
+            "unmapped glyph {ch:?} should render visibly"
+        );
+    }
 }
 
 #[test]

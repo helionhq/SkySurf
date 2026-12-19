@@ -171,8 +171,12 @@ pub enum AgentAction {
         keys: String,
     },
     Scroll {
-        x: f32,
-        y: f32,
+        /// Optional normalized X (0..1000). `None` scrolls at the current OS pointer without moving it.
+        #[serde(default)]
+        x: Option<f32>,
+        /// Optional normalized Y (0..1000). `None` scrolls at the current OS pointer without moving it.
+        #[serde(default)]
+        y: Option<f32>,
         /// Positive scrolls up, negative scrolls down (in notch units, e.g. -5).
         delta_y: i32,
         #[serde(default)]
@@ -210,8 +214,9 @@ pub enum AgentAction {
         label: Option<String>,
         #[serde(default)]
         color: AnnotationColor,
-        #[serde(default = "default_ann_ttl")]
-        duration_ms: u64,
+        /// Optional explicit lifetime in ms (`Some(0)` = sticky until cleared; `None` = use config default).
+        #[serde(default)]
+        duration_ms: Option<u64>,
     },
     ClearAnnotations,
     ReadScreen {
@@ -249,12 +254,20 @@ fn default_ann_w() -> f32 {
 fn default_ann_h() -> f32 {
     45.0
 }
-fn default_ann_ttl() -> u64 {
-    15000
-}
 fn default_shell() -> String {
     "powershell".to_string()
 }
+
+/// Exact canonical tool names allowed in Guide (annotate-only) mode.
+pub const GUIDE_ACTION_NAMES: &[&str] = &[
+    "annotate",
+    "clear_annotations",
+    "read_screen",
+    "list_windows",
+    "move_mouse",
+    "wait",
+    "done",
+];
 
 impl AgentAction {
     /// Human-friendly short description rendered directly in the floating HUD status bar.
@@ -390,6 +403,90 @@ impl AgentAction {
             AgentAction::Wait { .. } => "clock",
             AgentAction::Done { .. } => "check",
         }
+    }
+
+    /// Full, untruncated action description shown during security confirmation prompts so
+    /// command targets, paths, and arguments are never hidden behind a short status label.
+    pub fn confirmation_summary(&self) -> String {
+        match self {
+            AgentAction::RunCommand { command, shell } => {
+                let compact = command.replace('\r', "").replace('\n', " \\n ");
+                format!("Run {shell}: {compact}")
+            }
+            AgentAction::OpenApp { name_or_path, args } => {
+                if args.is_empty() {
+                    format!("Open app {name_or_path}")
+                } else {
+                    format!("Open app {name_or_path} {}", args.join(" "))
+                }
+            }
+            AgentAction::Click {
+                x,
+                y,
+                button,
+                clicks,
+                label,
+            } => {
+                let verb = match (button, clicks) {
+                    (MouseButton::Right, _) => "Right-click",
+                    (MouseButton::Middle, _) => "Middle-click",
+                    (_, 2) => "Double-click",
+                    _ => "Click",
+                };
+                if let Some(lbl) = label.as_deref().filter(|s| !s.trim().is_empty()) {
+                    format!("{verb} \"{lbl}\" at ({:.0}, {:.0})", x, y)
+                } else {
+                    format!("{verb} unlabeled control at ({:.0}, {:.0})", x, y)
+                }
+            }
+            AgentAction::TypeText { text, submit } => {
+                let visible = text.replace('\r', "").replace('\n', "\\n");
+                let has_nl = text.contains('\n') || text.contains('\r');
+                if *submit || has_nl {
+                    format!("Type and submit \"{visible}\"")
+                } else {
+                    format!("Type \"{visible}\"")
+                }
+            }
+            AgentAction::PressKeys { keys } => format!("Press keys {keys}"),
+            AgentAction::WindowControl { command } => match command {
+                WindowCommand::Close => "Close active window".to_string(),
+                WindowCommand::LockScreen => "Lock Windows session".to_string(),
+                _ => self.hud_label(),
+            },
+            _ => self.hud_label(),
+        }
+    }
+
+    /// Canonical snake_case tool name corresponding to this action.
+    pub fn canonical_tool_name(&self) -> &'static str {
+        match self {
+            AgentAction::Click { .. } => "click",
+            AgentAction::MoveMouse { .. } => "move_mouse",
+            AgentAction::Drag { .. } => "drag",
+            AgentAction::TypeText { .. } => "type_text",
+            AgentAction::PressKeys { .. } => "press_keys",
+            AgentAction::Scroll { .. } => "scroll",
+            AgentAction::OpenApp { .. } => "open_app",
+            AgentAction::OpenUrl { .. } => "open_url",
+            AgentAction::FocusWindow { .. } => "focus_window",
+            AgentAction::ListWindows => "list_windows",
+            AgentAction::GetClipboard => "get_clipboard",
+            AgentAction::SetClipboard { .. } => "set_clipboard",
+            AgentAction::Annotate { .. } => "annotate",
+            AgentAction::ClearAnnotations => "clear_annotations",
+            AgentAction::ReadScreen { .. } => "read_screen",
+            AgentAction::RunCommand { .. } => "run_command",
+            AgentAction::MediaControl { .. } => "media_control",
+            AgentAction::WindowControl { .. } => "window_control",
+            AgentAction::Wait { .. } => "wait",
+            AgentAction::Done { .. } => "done",
+        }
+    }
+
+    /// True if this action is part of the explicitly advertised Guide-mode tool set.
+    pub fn is_allowed_in_guide(&self) -> bool {
+        GUIDE_ACTION_NAMES.contains(&self.canonical_tool_name())
     }
 
     /// Returns true if this action mutates system state (blocked in Guide and DryRun modes).

@@ -45,12 +45,59 @@ pub fn hmonitor_from(v: isize) -> HMONITOR {
     HMONITOR(v as _)
 }
 
-/// Excludes a window from screen capture. Uses `WDA_EXCLUDEFROMCAPTURE` (Win10 2004+) and
-/// optionally falls back to `WDA_MONITOR` (shows black in captures) on older builds.
-/// Returns `true` only when true exclusion is active.
+/// Returns true if the running Windows build supports true `WDA_EXCLUDEFROMCAPTURE`
+/// (Windows 10 version 2004 / build 19041 or newer). On earlier Windows 10 builds,
+/// `SetWindowDisplayAffinity(..., WDA_EXCLUDEFROMCAPTURE)` succeeds but behaves as
+/// `WDA_MONITOR`, which turns screenshots black.
+fn supports_true_capture_exclusion() -> bool {
+    use std::sync::OnceLock;
+    use windows::core::s;
+    use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+
+    #[repr(C)]
+    struct RtlOsVersionInfoW {
+        dw_os_version_info_size: u32,
+        dw_major_version: u32,
+        dw_minor_version: u32,
+        dw_build_number: u32,
+        dw_platform_id: u32,
+        sz_csd_version: [u16; 128],
+    }
+
+    static SUPPORTED: OnceLock<bool> = OnceLock::new();
+    *SUPPORTED.get_or_init(|| unsafe {
+        let Ok(ntdll) = GetModuleHandleW(windows::core::w!("ntdll.dll")) else {
+            return false;
+        };
+        let Some(proc_addr) = GetProcAddress(ntdll, s!("RtlGetVersion")) else {
+            return false;
+        };
+        let rtl_get_version: extern "system" fn(*mut RtlOsVersionInfoW) -> i32 =
+            std::mem::transmute(proc_addr);
+        let mut info = RtlOsVersionInfoW {
+            dw_os_version_info_size: std::mem::size_of::<RtlOsVersionInfoW>() as u32,
+            dw_major_version: 0,
+            dw_minor_version: 0,
+            dw_build_number: 0,
+            dw_platform_id: 0,
+            sz_csd_version: [0; 128],
+        };
+        if rtl_get_version(&mut info) != 0 {
+            return false;
+        }
+        info.dw_major_version > 10 || (info.dw_major_version == 10 && info.dw_build_number >= 19041)
+    })
+}
+
+/// Excludes a window from screen capture. Uses `WDA_EXCLUDEFROMCAPTURE` only on Win10 2004+
+/// (build >= 19041); on older builds optionally falls back to `WDA_MONITOR` (only when
+/// `allow_monitor_fallback` is true) and returns `false` so the capture path switches to GDI
+/// while Skysurf UI is visible.
 pub fn exclude_from_capture(hwnd: HWND, allow_monitor_fallback: bool) -> bool {
     unsafe {
-        if SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE).is_ok() {
+        if supports_true_capture_exclusion()
+            && SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE).is_ok()
+        {
             return true;
         }
         if allow_monitor_fallback {
@@ -60,7 +107,7 @@ pub fn exclude_from_capture(hwnd: HWND, allow_monitor_fallback: bool) -> bool {
                 tracing::info!("WDA_EXCLUDEFROMCAPTURE unavailable; using WDA_MONITOR fallback");
             }
         } else {
-            tracing::info!("WDA_EXCLUDEFROMCAPTURE unavailable on this Windows build");
+            tracing::info!("WDA_EXCLUDEFROMCAPTURE unavailable on this Windows build; using GDI fallback while UI is visible");
         }
         false
     }

@@ -413,28 +413,39 @@ impl HudWindow {
     }
 
     /// Makes the HUD focusable (and focused) while typing; otherwise it never takes focus.
+    /// Commits `text_mode = true` only after foreground activation succeeds so a failed
+    /// focus attempt can retry on the next refresh.
     pub fn set_text_input(&self, on: bool) {
-        if self.text_mode.get() == on {
-            return;
-        }
-        self.text_mode.set(on);
-        self.pending_high.set(0);
-        unsafe {
-            let ex = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE);
-            let na = WS_EX_NOACTIVATE.0 as isize;
-            if on {
+        if on {
+            if self.text_mode.get() && unsafe { GetForegroundWindow() } == self.hwnd {
+                return;
+            }
+            self.pending_high.set(0);
+            unsafe {
+                let ex = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE);
+                let na = WS_EX_NOACTIVATE.0 as isize;
                 let fg = GetForegroundWindow();
-                if fg != self.hwnd {
+                if fg != self.hwnd && self.prev_foreground.get() == 0 {
                     self.prev_foreground.set(hwnd_to_isize(fg));
                 }
                 SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, ex & !na);
-                crate::os_actions::force_foreground(self.hwnd);
+                let focused = crate::os_actions::force_foreground(self.hwnd);
                 let _ = SetFocus(self.hwnd);
-            } else {
+                self.text_mode.set(focused);
+            }
+        } else {
+            if !self.text_mode.get() && self.prev_foreground.get() == 0 {
+                return;
+            }
+            self.text_mode.set(false);
+            self.pending_high.set(0);
+            unsafe {
+                let ex = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE);
+                let na = WS_EX_NOACTIVATE.0 as isize;
                 SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, ex | na);
                 let prev = self.prev_foreground.replace(0);
                 if GetForegroundWindow() == self.hwnd && prev != 0 {
-                    crate::os_actions::force_foreground(hwnd_from(prev));
+                    let _ = crate::os_actions::force_foreground(hwnd_from(prev));
                 }
             }
         }
@@ -598,7 +609,8 @@ fn is_animating(ov: &OverlayState, now: u64) -> bool {
     }
     ov.annotations.iter().any(|a| {
         let age = now.saturating_sub(a.created_at_ms);
-        age < FADE_IN_MS
+        a.kind == skysurf_core::AnnotationKind::Circle
+            || age < FADE_IN_MS
             || (a.duration_ms > 0 && now + FADE_OUT_MS >= a.created_at_ms + a.duration_ms)
     })
 }
@@ -648,7 +660,9 @@ impl OverlayWindow {
             );
             if let Err(e) = blit(self.hwnd, &self.surface, &surface, b.x, b.y) {
                 tracing::debug!("overlay blit failed: {e}");
-                return OverlayStatus::Hidden;
+                // Hide any stale frame and keep retries scheduled while visuals remain active.
+                self.hide();
+                return OverlayStatus::Animating;
             }
             *self.last.borrow_mut() = Some((normalized, b));
             if !self.visible.get() {

@@ -184,23 +184,31 @@ impl Tray {
         copy_tip(&mut nid.szTip, tip);
         let ok = unsafe {
             if self.added.get() {
-                Shell_NotifyIconW(NIM_MODIFY, &nid).as_bool()
+                if Shell_NotifyIconW(NIM_MODIFY, &nid).as_bool() {
+                    true
+                } else {
+                    // Explorer may have restarted or dropped the entry; retry NIM_ADD.
+                    Shell_NotifyIconW(NIM_ADD, &nid).as_bool()
+                }
             } else {
                 Shell_NotifyIconW(NIM_ADD, &nid).as_bool()
             }
         };
         if ok {
             self.added.set(true);
+            let old = self.icon.replace(icon.0 as isize);
+            if old != 0 {
+                unsafe {
+                    let _ = DestroyIcon(HICON(old as _));
+                }
+            }
+            self.state.set(Some(state));
         } else {
-            tracing::debug!("Shell_NotifyIconW failed (explorer not ready?)");
-        }
-        let old = self.icon.replace(icon.0 as isize);
-        if old != 0 {
+            tracing::debug!("Shell_NotifyIconW failed (explorer not ready?); keeping prior state");
             unsafe {
-                let _ = DestroyIcon(HICON(old as _));
+                let _ = DestroyIcon(icon);
             }
         }
-        self.state.set(Some(state));
     }
 
     /// Re-adds the icon after Explorer restarts ("TaskbarCreated").
@@ -249,14 +257,9 @@ impl Tray {
             let h = ui.shared.hud.lock();
             (h.phase, h.mode)
         };
-        let (voice_hk, text_hk, bar) = {
-            let c = ui.shared.config.read();
-            (
-                c.hotkeys.voice_toggle.clone(),
-                c.hotkeys.text_input.clone(),
-                c.hud.bar_position,
-            )
-        };
+        let bar = ui.shared.config.read().hud.bar_position;
+        let voice_hk = effective_voice_hotkey();
+        let text_hk = effective_text_hotkey();
         let startup = is_startup_enabled();
         unsafe {
             let Ok(menu) = CreatePopupMenu() else { return };
@@ -269,21 +272,17 @@ impl Tray {
             add(menu, MF_STRING, ID_OPEN_APP as usize, "Open Skysurf App");
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
             let active = phase != HudPhase::Hidden;
-            add(
-                menu,
-                MF_STRING,
-                ID_LISTEN as usize,
-                &format!(
-                    "{}\t{voice_hk}",
-                    if active { "Close Bar" } else { "Start Skysurf" }
-                ),
-            );
-            add(
-                menu,
-                MF_STRING,
-                ID_TYPE as usize,
-                &format!("Type Command...\t{text_hk}"),
-            );
+            let listen_base = if active { "Close Bar" } else { "Start Skysurf" };
+            let listen_label = match voice_hk {
+                Some(ref hk) => format!("{listen_base}\t{hk}"),
+                None => listen_base.to_string(),
+            };
+            add(menu, MF_STRING, ID_LISTEN as usize, &listen_label);
+            let type_label = match text_hk {
+                Some(ref hk) => format!("Type Command...\t{hk}"),
+                None => "Type Command...".to_string(),
+            };
+            add(menu, MF_STRING, ID_TYPE as usize, &type_label);
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
 
             add(
@@ -412,19 +411,58 @@ fn modifiers(spec: &HotkeySpec) -> HOT_KEY_MODIFIERS {
     m
 }
 
+static EFFECTIVE_VOICE_HOTKEY: parking_lot::Mutex<Option<String>> = parking_lot::const_mutex(None);
+static EFFECTIVE_TEXT_HOTKEY: parking_lot::Mutex<Option<String>> = parking_lot::const_mutex(None);
+
+fn effective_voice_hotkey() -> Option<String> {
+    EFFECTIVE_VOICE_HOTKEY.lock().clone()
+}
+
+fn effective_text_hotkey() -> Option<String> {
+    EFFECTIVE_TEXT_HOTKEY.lock().clone()
+}
+
+fn same_hotkey_binding(a: &HotkeySpec, b: &HotkeySpec) -> bool {
+    a.ctrl == b.ctrl
+        && a.alt == b.alt
+        && a.shift == b.shift
+        && a.win == b.win
+        && a.vk_code == b.vk_code
+}
+
 pub fn unregister_hotkeys(ctrl: HWND) {
     unsafe {
         let _ = UnregisterHotKey(ctrl, HOTKEY_VOICE);
         let _ = UnregisterHotKey(ctrl, HOTKEY_TEXT);
     }
+    *EFFECTIVE_VOICE_HOTKEY.lock() = None;
+    *EFFECTIVE_TEXT_HOTKEY.lock() = None;
 }
 
 /// (Re-)registers the voice and text hotkeys from `config`.
 /// If the configured primary voice hotkey is already claimed by another Windows app
-/// (for example PowerToys Run on Alt+Space), automatically tries safe fallbacks so the
-/// user always has a working global hotkey.
+/// (for example PowerToys Run on Alt+Space), automatically tries safe fallbacks that
+/// do not collide with the configured text hotkey.
 pub fn register_hotkeys(ctrl: HWND, config: &Config) {
     unregister_hotkeys(ctrl);
+
+    let text_raw = config.hotkeys.text_input.as_str();
+    let parsed_text = HotkeySpec::parse(text_raw).ok();
+    if let Some(ref spec) = parsed_text {
+        unsafe {
+            if let Err(e) = RegisterHotKey(ctrl, HOTKEY_TEXT, modifiers(spec), spec.vk_code) {
+                tracing::warn!(
+                    "could not register text hotkey '{text_raw}' (in use by another app?): {e}"
+                );
+            } else {
+                *EFFECTIVE_TEXT_HOTKEY.lock() = Some(text_raw.to_string());
+                tracing::info!("registered text hotkey '{text_raw}'");
+            }
+        }
+    } else {
+        tracing::warn!("invalid text hotkey '{text_raw}'");
+    }
+
     let voice_candidates = [
         config.hotkeys.voice_toggle.as_str(),
         "Alt+Shift+Space",
@@ -433,45 +471,42 @@ pub fn register_hotkeys(ctrl: HWND, config: &Config) {
     let mut voice_registered = false;
     for (idx, raw) in voice_candidates.iter().enumerate() {
         match HotkeySpec::parse(raw) {
-            Ok(spec) => unsafe {
-                match RegisterHotKey(ctrl, HOTKEY_VOICE, modifiers(&spec), spec.vk_code) {
-                    Ok(()) => {
-                        if idx > 0 {
-                            tracing::warn!(
-                                "primary hotkey '{}' was busy; registered fallback '{}'",
-                                config.hotkeys.voice_toggle,
-                                raw
-                            );
-                        } else {
-                            tracing::info!("registered voice hotkey '{}'", raw);
+            Ok(spec) => {
+                // Never claim the user's configured text hotkey as a voice fallback.
+                if idx > 0
+                    && parsed_text
+                        .as_ref()
+                        .is_some_and(|t| same_hotkey_binding(&spec, t))
+                {
+                    continue;
+                }
+                unsafe {
+                    match RegisterHotKey(ctrl, HOTKEY_VOICE, modifiers(&spec), spec.vk_code) {
+                        Ok(()) => {
+                            if idx > 0 {
+                                tracing::warn!(
+                                    "primary hotkey '{}' was busy; registered fallback '{}'",
+                                    config.hotkeys.voice_toggle,
+                                    raw
+                                );
+                            } else {
+                                tracing::info!("registered voice hotkey '{}'", raw);
+                            }
+                            *EFFECTIVE_VOICE_HOTKEY.lock() = Some((*raw).to_string());
+                            voice_registered = true;
+                            break;
                         }
-                        voice_registered = true;
-                        break;
-                    }
-                    Err(e) => {
-                        tracing::warn!("could not register voice hotkey '{raw}': {e}");
+                        Err(e) => {
+                            tracing::warn!("could not register voice hotkey '{raw}': {e}");
+                        }
                     }
                 }
-            },
+            }
             Err(e) => tracing::warn!("invalid voice hotkey '{raw}': {e}"),
         }
     }
     if !voice_registered {
         tracing::error!("failed to register any voice hotkey");
-    }
-
-    let text_raw = config.hotkeys.text_input.as_str();
-    match HotkeySpec::parse(text_raw) {
-        Ok(spec) => unsafe {
-            if let Err(e) = RegisterHotKey(ctrl, HOTKEY_TEXT, modifiers(&spec), spec.vk_code) {
-                tracing::warn!(
-                    "could not register text hotkey '{text_raw}' (in use by another app?): {e}"
-                );
-            } else {
-                tracing::info!("registered text hotkey '{text_raw}'");
-            }
-        },
-        Err(e) => tracing::warn!("invalid text hotkey '{text_raw}': {e}"),
     }
 }
 

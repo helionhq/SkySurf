@@ -279,7 +279,9 @@ impl<'a> Canvas<'a> {
         let s = self.s;
         let color = theme::annotation_tint(a.color);
         let (cx, cy) = (self.fx(a.x), self.fy(a.y));
-        let r = self.fw(a.width).clamp(10.0 * s, self.w.min(self.h) * 0.5);
+        let max_r = (self.w.min(self.h) * 0.5).max(1.0);
+        let min_r = (10.0 * s).min(max_r);
+        let r = self.fw(a.width).clamp(min_r, max_r);
         let age = self.now.saturating_sub(a.created_at_ms) as f32;
         let pr = r + 1.5 * s * (age * TAU / 1800.0).sin();
         // One gentle expanding echo ring.
@@ -336,6 +338,9 @@ impl<'a> Canvas<'a> {
         let len = (dx * dx + dy * dy).sqrt();
         if len < 2.0 {
             draw::fill_circle(&mut self.pm, x0, y0, 4.0 * s, color.alpha(alpha));
+            if let Some(label) = a.label.as_deref() {
+                self.label_badge(label, x0, y0 - 8.0 * s, y0 + 8.0 * s, alpha, false);
+            }
             return;
         }
         let (ux, uy) = (dx / len, dy / len);
@@ -534,24 +539,39 @@ impl<'a> Canvas<'a> {
             px.copy_from_slice(&full);
         }
         let data = self.pm.data_mut();
+        let mut row_keep = vec![1.0f32; wi];
         for y in 0..hi {
             let row = &mut data[y * stride..(y + 1) * stride];
             row.copy_from_slice(&template);
             let fy = y as f32 + 0.5;
+            let mut min_x = wi;
+            let mut max_x = 0usize;
             for cut in cuts.iter().filter(|c| y >= c.y0 && y < c.y1) {
-                for x in cut.x0..cut.x1 {
-                    let fx = x as f32 + 0.5;
-                    // Remaining scrim factor = min over cut-outs of (1 - coverage·reveal).
-                    let mut keep = 1.0f32;
-                    for c in &cuts {
-                        let d = draw::rrect_sdf(fx, fy, c.cx, c.cy, c.hx, c.hy, c.r);
-                        let cov = (0.5 - d).clamp(0.0, 1.0);
-                        keep = keep.min(1.0 - cov * c.reveal);
+                min_x = min_x.min(cut.x0);
+                max_x = max_x.max(cut.x1);
+            }
+            if min_x >= max_x {
+                continue;
+            }
+            row_keep[min_x..max_x].fill(1.0);
+            for cut in cuts.iter().filter(|c| y >= c.y0 && y < c.y1) {
+                for (dx, slot) in row_keep[cut.x0..cut.x1].iter_mut().enumerate() {
+                    let fx = (cut.x0 + dx) as f32 + 0.5;
+                    let d = draw::rrect_sdf(fx, fy, cut.cx, cut.cy, cut.hx, cut.hy, cut.r);
+                    let cov = (0.5 - d).clamp(0.0, 1.0);
+                    if cov > 0.0 {
+                        let rem = 1.0 - cov * cut.reveal;
+                        if rem < *slot {
+                            *slot = rem;
+                        }
                     }
-                    if keep < 1.0 {
-                        let k = (keep * 255.0 + 0.5) as usize;
-                        row[x * 4..x * 4 + 4].copy_from_slice(&lut[k.min(255)]);
-                    }
+                }
+            }
+            for (dx, &keep) in row_keep[min_x..max_x].iter().enumerate() {
+                if keep < 1.0 {
+                    let x = min_x + dx;
+                    let k = (keep * 255.0 + 0.5) as usize;
+                    row[x * 4..x * 4 + 4].copy_from_slice(&lut[k.min(255)]);
                 }
             }
         }
@@ -659,7 +679,8 @@ impl<'a> Canvas<'a> {
         pb.quad_to(qx, qy, x1, y1);
         if let Some(path) = pb.finish() {
             let period = 13.0 * s;
-            let offset = -((self.now as f32 * 0.04 * s) % period);
+            let elapsed = self.now.saturating_sub(d.created_at_ms) as f32;
+            let offset = -((elapsed * 0.04 * s) % period);
             draw::stroke_dashed(
                 &mut self.pm,
                 &path,
@@ -777,7 +798,8 @@ pub(crate) fn render_overlay(
     dpi_scale: f32,
 ) -> RenderedSurface {
     let Some(pm) = Pixmap::new(width, height) else {
-        return RenderedSurface::empty(width, height);
+        return RenderedSurface::try_empty(width, height)
+            .unwrap_or_else(|| RenderedSurface::empty(0, 0));
     };
     let s = if dpi_scale.is_finite() {
         dpi_scale.clamp(0.5, 4.0)

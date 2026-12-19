@@ -15,10 +15,42 @@ use skysurf_core::{
 use skysurf_ui::SkysurfRenderer;
 use skysurf_win::{MicCaptureGuard, ShellEvent, TextKeyEvent, WinPlatformBackend};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use tokio::sync::{mpsc, Mutex as AsyncMutex};
+use std::time::Duration;
+use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex};
+use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 use tracing_subscriber::{fmt, EnvFilter};
+
+/// In Windows release builds (`windows_subsystem = "windows"`), GUI executables do not inherit
+/// console handles automatically, which causes stdout/stderr to be dropped silently for CLI flags
+/// like `--check-config`, `--run`, `--help`, and `--version`. Attach to the parent console ONLY
+/// when explicit CLI flags are passed so normal tray launches stay silent.
+#[cfg(windows)]
+fn attach_parent_console_if_cli() {
+    let is_cli = std::env::args_os().skip(1).any(|arg| {
+        let s = arg.to_string_lossy();
+        matches!(
+            s.as_ref(),
+            "-h" | "--help" | "-V" | "--version" | "--check-config" | "--run" | "--render-demo"
+        ) || s.starts_with("--run=")
+            || s.starts_with("--render-demo=")
+    });
+    if is_cli {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn AttachConsole(dw_process_id: u32) -> i32;
+        }
+        const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
+        unsafe {
+            let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn attach_parent_console_if_cli() {}
 
 #[derive(Debug, Parser)]
 #[command(
@@ -66,7 +98,13 @@ struct ActiveVoiceSession {
     level_task: tokio::task::JoinHandle<()>,
 }
 
-static NEXT_VOICE_SESSION_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+static NEXT_VOICE_SESSION_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_VOICE_CONNECT_GEN: AtomicU64 = AtomicU64::new(1);
+
+struct PendingVoiceConnect {
+    gen_id: u64,
+    cancel: CancellationToken,
+}
 
 struct ShellControlHooks {
     backend: WinPlatformBackend,
@@ -77,12 +115,19 @@ struct ShellControlHooks {
 impl ControlHooks for ShellControlHooks {
     fn on_config_saved(&self, cfg: &Config) {
         self.backend.apply_config(cfg);
-        // Push updated custom dictionary terms live to an active AssemblyAI session if running
+        // Push updated custom dictionary terms live to an active AssemblyAI session if running,
+        // releasing `voice_slot` BEFORE awaiting the bounded control channel so Stop/Quit never block.
         let terms = cfg.voice.sanitized_dictionary();
         let slot = self.voice_slot.clone();
         self.runtime_handle.spawn(async move {
-            if let Some(session) = slot.lock().await.as_ref() {
-                let _ = session.handle.update_keyterms(terms).await;
+            let ctrl = slot
+                .lock()
+                .await
+                .as_ref()
+                .map(|s| s.handle.control_handle());
+            if let Some(ctrl) = ctrl {
+                let _ =
+                    tokio::time::timeout(Duration::from_secs(2), ctrl.update_keyterms(terms)).await;
             }
         });
     }
@@ -97,6 +142,7 @@ impl ControlHooks for ShellControlHooks {
 }
 
 fn main() -> Result<()> {
+    attach_parent_console_if_cli();
     let cli = Cli::parse();
     init_logging();
 
@@ -129,8 +175,10 @@ fn main() -> Result<()> {
     let backend_arc = Arc::new(win_backend.clone());
     let engine = Arc::new(AgentEngine::new(backend_arc.clone(), cfg.clone()));
 
-    // One-shot CLI command mode
+    // One-shot CLI command mode: run non-interactively so actions requiring user confirmation
+    // fail cleanly with a descriptive error instead of waiting forever without a shell loop.
     if let Some(command) = cli.run {
+        engine.set_interactive(false);
         let res = runtime.block_on(engine.execute_command(command))?;
         println!(
             "[{}] {} ({} steps, {}ms)",
@@ -151,7 +199,13 @@ fn main() -> Result<()> {
 
     // Ensure config file exists so users can also edit it directly if desired
     if !cfg_path.exists() {
-        let _ = cfg.save(&cfg_path);
+        if let Err(err) = cfg.save(&cfg_path) {
+            warn!(
+                path = %cfg_path.display(),
+                error = %err,
+                "Failed creating initial config file"
+            );
+        }
     }
 
     let voice_slot: Arc<AsyncMutex<Option<ActiveVoiceSession>>> = Arc::new(AsyncMutex::new(None));
@@ -206,6 +260,59 @@ async fn ensure_control_server(
     Ok(url)
 }
 
+async fn cancel_voice_connecting(connecting: &Arc<AsyncMutex<Option<PendingVoiceConnect>>>) {
+    if let Some(pending) = connecting.lock().await.take() {
+        pending.cancel.cancel();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn spawn_voice_startup(
+    backend: WinPlatformBackend,
+    engine: Arc<AgentEngine>,
+    control_state: Arc<ControlState>,
+    voice_slot: Arc<AsyncMutex<Option<ActiveVoiceSession>>>,
+    voice_connecting: Arc<AsyncMutex<Option<PendingVoiceConnect>>>,
+    cfg: Config,
+) {
+    // Cancel any previous in-flight voice connection attempt so late handshakes cannot publish.
+    cancel_voice_connecting(&voice_connecting).await;
+    let gen_id = NEXT_VOICE_CONNECT_GEN.fetch_add(1, Ordering::SeqCst);
+    let cancel = CancellationToken::new();
+    *voice_connecting.lock().await = Some(PendingVoiceConnect {
+        gen_id,
+        cancel: cancel.clone(),
+    });
+
+    engine.begin_listening();
+
+    tokio::spawn(async move {
+        let res = start_voice_session(
+            &backend,
+            engine.clone(),
+            control_state,
+            voice_slot,
+            &cfg,
+            cancel.clone(),
+        )
+        .await;
+
+        {
+            let mut slot = voice_connecting.lock().await;
+            if slot.as_ref().map(|p| p.gen_id) == Some(gen_id) {
+                *slot = None;
+            }
+        }
+
+        if let Err(err) = res {
+            if !cancel.is_cancelled() {
+                error!(error = %err, "Failed starting voice session");
+                engine.show_error(format!("Mic / Voice error: {err}"));
+            }
+        }
+    });
+}
+
 async fn run_event_coordinator(
     backend: WinPlatformBackend,
     engine: Arc<AgentEngine>,
@@ -216,6 +323,8 @@ async fn run_event_coordinator(
     open_app_on_start: bool,
 ) {
     let server_slot: Arc<AsyncMutex<Option<ControlServerHandle>>> = Arc::new(AsyncMutex::new(None));
+    let voice_connecting: Arc<AsyncMutex<Option<PendingVoiceConnect>>> =
+        Arc::new(AsyncMutex::new(None));
 
     // If Remote Control is enabled in config (or user passed --open-app), start server immediately
     let boot_cfg = engine.config_snapshot();
@@ -237,8 +346,11 @@ async fn run_event_coordinator(
             // Hotkey toggles the entire Skysurf session cleanly ON or OFF.
             // Once open, Skysurf stays active until the user clicks × or presses the hotkey again.
             ShellEvent::ToggleVoiceHotkey => {
-                let is_open = engine.is_hud_visible() || voice_slot.lock().await.is_some();
+                let is_open = engine.is_hud_visible()
+                    || voice_slot.lock().await.is_some()
+                    || voice_connecting.lock().await.is_some();
                 if is_open {
+                    cancel_voice_connecting(&voice_connecting).await;
                     if let Some(session) = voice_slot.lock().await.take() {
                         stop_voice_session(session).await;
                     }
@@ -254,27 +366,20 @@ async fn run_event_coordinator(
                     continue;
                 }
 
-                match start_voice_session(
-                    &backend,
+                spawn_voice_startup(
+                    backend.clone(),
                     engine.clone(),
                     control_state.clone(),
                     voice_slot.clone(),
-                    &cfg,
+                    voice_connecting.clone(),
+                    cfg,
                 )
-                .await
-                {
-                    Ok(session) => {
-                        *voice_slot.lock().await = Some(session);
-                    }
-                    Err(err) => {
-                        error!(error = %err, "Failed starting voice session");
-                        engine.show_error(format!("Mic / Voice error: {err}"));
-                    }
-                }
+                .await;
             }
 
             ShellEvent::TextInputHotkey => {
                 if engine.is_hud_visible() && engine.is_text_input_open() {
+                    cancel_voice_connecting(&voice_connecting).await;
                     if let Some(session) = voice_slot.lock().await.take() {
                         stop_voice_session(session).await;
                     }
@@ -286,12 +391,14 @@ async fn run_event_coordinator(
             }
 
             // Double-Esc: if a task is running, interrupt it and keep the bar open with ×;
-            // if already idle, close the bar cleanly.
+            // if already idle (or still connecting voice), cancel voice startup and close cleanly.
             ShellEvent::EmergencyStop => {
                 if engine.is_busy() || engine.is_confirming() {
-                    let has_voice = voice_slot.lock().await.is_some();
+                    let has_voice = voice_slot.lock().await.is_some()
+                        || voice_connecting.lock().await.is_some();
                     engine.interrupt_task(has_voice);
                 } else {
+                    cancel_voice_connecting(&voice_connecting).await;
                     if let Some(session) = voice_slot.lock().await.take() {
                         stop_voice_session(session).await;
                     }
@@ -319,38 +426,38 @@ async fn run_event_coordinator(
                             .store(next_muted, std::sync::atomic::Ordering::SeqCst);
                     } else {
                         drop(guard);
-                        let cfg = engine.config_snapshot();
-                        if cfg.has_voice_key() {
-                            match start_voice_session(
-                                &backend,
-                                engine.clone(),
-                                control_state.clone(),
-                                voice_slot.clone(),
-                                &cfg,
-                            )
-                            .await
-                            {
-                                Ok(session) => {
-                                    *voice_slot.lock().await = Some(session);
-                                }
-                                Err(err) => {
-                                    error!(error = %err, "Failed starting voice session from bar");
-                                    engine.show_error(format!("Mic / Voice error: {err}"));
-                                }
-                            }
-                        } else {
+                        if voice_connecting.lock().await.is_some() {
+                            // Voice connection is already in progress; cancel startup if user mutes.
+                            cancel_voice_connecting(&voice_connecting).await;
                             let _ = engine.toggle_mic_muted();
+                        } else {
+                            let cfg = engine.config_snapshot();
+                            if cfg.has_voice_key() {
+                                spawn_voice_startup(
+                                    backend.clone(),
+                                    engine.clone(),
+                                    control_state.clone(),
+                                    voice_slot.clone(),
+                                    voice_connecting.clone(),
+                                    cfg,
+                                )
+                                .await;
+                            } else {
+                                let _ = engine.toggle_mic_muted();
+                            }
                         }
                     }
                 }
                 // Clicking Stop (■) next to mic while working interrupts ONLY the current task
                 // and leaves the bar open in idle state (showing × to close).
                 HudHitAction::Stop => {
-                    let has_voice = voice_slot.lock().await.is_some();
+                    let has_voice = voice_slot.lock().await.is_some()
+                        || voice_connecting.lock().await.is_some();
                     engine.interrupt_task(has_voice);
                 }
                 // Clicking Close (×) next to mic when idle ends the session and hides the bar.
                 HudHitAction::Dismiss => {
+                    cancel_voice_connecting(&voice_connecting).await;
                     if let Some(session) = voice_slot.lock().await.take() {
                         stop_voice_session(session).await;
                     }
@@ -372,6 +479,7 @@ async fn run_event_coordinator(
                         // Blur inline typing without closing an active voice session
                         engine.cancel_text_input();
                         if !engine.is_hud_visible() {
+                            cancel_voice_connecting(&voice_connecting).await;
                             if let Some(session) = voice_slot.lock().await.take() {
                                 stop_voice_session(session).await;
                             }
@@ -393,16 +501,28 @@ async fn run_event_coordinator(
             },
 
             ShellEvent::TraySetMode(mode) => {
+                let _commit_guard = control_state.config_commit_lock.lock().await;
                 engine.set_mode(mode);
                 let cfg = engine.config_snapshot();
-                let _ = cfg.save(&cfg_path);
+                if let Err(err) = cfg.save(&cfg_path) {
+                    warn!(error = %err, "Failed saving mode change to config");
+                    engine.show_error(format!(
+                        "Mode changed live, but config could not be saved and may revert on restart: {err}"
+                    ));
+                }
             }
 
             ShellEvent::TraySetBarPosition(pos) => {
+                let _commit_guard = control_state.config_commit_lock.lock().await;
                 engine.set_bar_position(pos);
                 let cfg = engine.config_snapshot();
                 backend.apply_config(&cfg);
-                let _ = cfg.save(&cfg_path);
+                if let Err(err) = cfg.save(&cfg_path) {
+                    warn!(error = %err, "Failed saving bar position change to config");
+                    engine.show_error(format!(
+                        "Bar position changed live, but config could not be saved and may revert on restart: {err}"
+                    ));
+                }
             }
 
             ShellEvent::TrayClearAnnotations => {
@@ -438,6 +558,7 @@ async fn run_event_coordinator(
             }
 
             ShellEvent::TrayToggleStartup(enabled) => {
+                let _commit_guard = control_state.config_commit_lock.lock().await;
                 if let Err(err) = backend.set_startup_enabled(enabled) {
                     warn!(error = %err, "Failed toggling Windows startup entry");
                     engine.show_error(format!("Startup toggle failed: {err}"));
@@ -445,26 +566,50 @@ async fn run_event_coordinator(
                     let mut cfg = engine.config_snapshot();
                     cfg.general.start_on_login = enabled;
                     engine.update_config(cfg.clone());
-                    let _ = cfg.save(&cfg_path);
+                    if let Err(err) = cfg.save(&cfg_path) {
+                        warn!(error = %err, "Failed saving startup preference to config");
+                        engine.show_error(format!(
+                            "Windows startup entry updated, but config could not be saved and may revert on restart: {err}"
+                        ));
+                    }
                 }
             }
 
-            ShellEvent::ConfigUpdated(new_cfg) => {
+            ShellEvent::ConfigUpdated(mut new_cfg) => {
                 info!(model = %new_cfg.llm.model, "Applying updated Skysurf configuration");
+                let _commit_guard = control_state.config_commit_lock.lock().await;
+                // Merge latest paired devices under the serialized commit lock so native settings
+                // saves never overwrite paired-device records modified by the control server.
+                let latest = engine.config_snapshot();
+                new_cfg.remote.paired_devices = latest.remote.paired_devices;
                 engine.update_config(new_cfg.clone());
                 backend.apply_config(&new_cfg);
-                if let Some(session) = voice_slot.lock().await.as_ref() {
-                    let _ = session
-                        .handle
-                        .update_keyterms(new_cfg.voice.sanitized_dictionary())
+                // Release voice_slot before awaiting keyterms update so a stalled socket never blocks.
+                let ctrl = voice_slot
+                    .lock()
+                    .await
+                    .as_ref()
+                    .map(|s| s.handle.control_handle());
+                if let Some(ctrl) = ctrl {
+                    let terms = new_cfg.voice.sanitized_dictionary();
+                    tokio::spawn(async move {
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(2),
+                            ctrl.update_keyterms(terms),
+                        )
                         .await;
+                    });
                 }
                 if let Err(err) = new_cfg.save(&cfg_path) {
                     warn!(error = %err, "Failed saving updated config");
+                    engine.show_error(format!(
+                        "Settings applied live, but config could not be saved and may revert on restart: {err}"
+                    ));
                 }
             }
 
             ShellEvent::TrayQuit => {
+                cancel_voice_connecting(&voice_connecting).await;
                 if let Some(session) = voice_slot.lock().await.take() {
                     stop_voice_session(session).await;
                 }
@@ -486,9 +631,14 @@ async fn start_voice_session(
     control_state: Arc<ControlState>,
     voice_slot: Arc<AsyncMutex<Option<ActiveVoiceSession>>>,
     cfg: &Config,
-) -> Result<ActiveVoiceSession> {
-    let session_id = NEXT_VOICE_SESSION_ID.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    engine.begin_listening();
+    cancel: CancellationToken,
+) -> Result<()> {
+    if cancel.is_cancelled() {
+        return Ok(());
+    }
+
+    let session_id = NEXT_VOICE_SESSION_ID.fetch_add(1, Ordering::SeqCst);
+    let session_format_turns = cfg.voice.format_turns;
 
     let (raw_pcm_tx, mut raw_pcm_rx) = mpsc::channel::<Vec<u8>>(32);
     let (ws_pcm_tx, ws_pcm_rx) = mpsc::channel::<Vec<u8>>(32);
@@ -496,15 +646,32 @@ async fn start_voice_session(
     let muted = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
     let mic_guard = backend.start_mic_capture(cfg.voice.sample_rate, raw_pcm_tx, level_tx)?;
+    if cancel.is_cancelled() {
+        drop(mic_guard);
+        return Ok(());
+    }
+
     let aai_client = AssemblyAiClient::new(cfg)?;
-    let (handle, mut event_rx) = aai_client.connect(ws_pcm_rx).await?;
+    let (handle, mut event_rx) = tokio::select! {
+        _ = cancel.cancelled() => {
+            drop(mic_guard);
+            return Ok(());
+        }
+        res = aai_client.connect(ws_pcm_rx) => res?,
+    };
+
+    if cancel.is_cancelled() {
+        drop(mic_guard);
+        handle.shutdown(Duration::from_millis(300)).await;
+        return Ok(());
+    }
 
     // Gate raw PCM audio with instant mic mute toggle (sends digital silence while muted
     // so AssemblyAI WebSocket stays alive without hearing background noise)
     let fwd_muted = muted.clone();
     let forward_task = tokio::spawn(async move {
         while let Some(chunk) = raw_pcm_rx.recv().await {
-            let payload = if fwd_muted.load(std::sync::atomic::Ordering::Relaxed) {
+            let payload = if fwd_muted.load(Ordering::Relaxed) {
                 vec![0u8; chunk.len()]
             } else {
                 chunk
@@ -520,20 +687,25 @@ async fn start_voice_session(
     let lvl_muted = muted.clone();
     let level_task = tokio::spawn(async move {
         while let Some(rms) = level_rx.recv().await {
-            if !lvl_muted.load(std::sync::atomic::Ordering::Relaxed) {
+            if !lvl_muted.load(Ordering::Relaxed) {
                 level_engine.push_audio_level(rms);
             }
         }
     });
 
-    // Consume AssemblyAI Streaming v3 events continuously until the user closes the bar.
-    // If the WebSocket drops unexpectedly (sleep/network timeout), self-clean `voice_slot`
-    // so the mic is released and the next click/hotkey starts a fresh session cleanly.
+    // Gate the reader task on `ready_rx` so the session is ALWAYS published into `voice_slot`
+    // BEFORE EOF cleanup can inspect `voice_slot`, preventing an immediate disconnect from
+    // leaving a dead session and open mic guard behind.
+    let (ready_tx, ready_rx) = oneshot::channel::<()>();
     let reader_engine = engine.clone();
     let reader_state = control_state;
+    let reader_slot = voice_slot.clone();
     let reader_task = tokio::spawn(async move {
+        if ready_rx.await.is_err() {
+            return;
+        }
         while let Some(evt) = event_rx.recv().await {
-            if let Some(command) = reader_engine.handle_voice_event(evt) {
+            if let Some(command) = reader_engine.handle_voice_event(evt, session_format_turns) {
                 spawn_command_execution(
                     reader_engine.clone(),
                     reader_state.clone(),
@@ -542,7 +714,7 @@ async fn start_voice_session(
                 );
             }
         }
-        let mut guard = voice_slot.lock().await;
+        let mut guard = reader_slot.lock().await;
         if guard.as_ref().map(|s| s.id) == Some(session_id) {
             if let Some(dead) = guard.take() {
                 dead.forward_task.abort();
@@ -551,7 +723,7 @@ async fn start_voice_session(
         }
     });
 
-    Ok(ActiveVoiceSession {
+    let session = ActiveVoiceSession {
         id: session_id,
         handle,
         _mic_guard: mic_guard,
@@ -559,14 +731,43 @@ async fn start_voice_session(
         forward_task,
         reader_task,
         level_task,
-    })
+    };
+
+    let prev = {
+        let mut guard = voice_slot.lock().await;
+        if cancel.is_cancelled() {
+            drop(guard);
+            drop(ready_tx);
+            stop_voice_session(session).await;
+            return Ok(());
+        }
+        guard.replace(session)
+    };
+    let _ = ready_tx.send(());
+
+    if let Some(old) = prev {
+        stop_voice_session(old).await;
+    }
+
+    Ok(())
 }
 
 async fn stop_voice_session(session: ActiveVoiceSession) {
-    let _ = session.handle.terminate().await;
-    session.forward_task.abort();
-    session.reader_task.abort();
-    session.level_task.abort();
+    let ActiveVoiceSession {
+        handle,
+        _mic_guard,
+        forward_task,
+        reader_task,
+        level_task,
+        ..
+    } = session;
+    // Always stop local audio capture and forwarding first so a stalled WebSocket can never
+    // keep the microphone open.
+    forward_task.abort();
+    level_task.abort();
+    drop(_mic_guard);
+    handle.shutdown(Duration::from_millis(500)).await;
+    reader_task.abort();
 }
 
 /// Executes a command while keeping the Skysurf bar and voice session continuously alive
@@ -661,6 +862,16 @@ async fn run_check_config(cfg: &Config, path: &Path) -> Result<()> {
         }
     }
 
+    if cfg.has_voice_key() {
+        match AssemblyAiClient::new(cfg) {
+            Ok(client) => match client.verify_connection().await {
+                Ok(info) => println!("  [OK]   {info}"),
+                Err(e) => println!("  [FAIL] AssemblyAI check failed: {e}"),
+            },
+            Err(e) => println!("  [FAIL] AssemblyAI client error: {e}"),
+        }
+    }
+
     if !report.errors.is_empty() {
         anyhow::bail!("Configuration has {} error(s)", report.errors.len());
     }
@@ -719,6 +930,7 @@ fn render_visual_demo(out_dir: &Path) -> Result<()> {
                 headline: "Delete 12 temp files in Downloads".into(),
                 confirm: Some(ConfirmPrompt {
                     id: "c1".into(),
+                    prompt_id: 1,
                     summary: "Delete 12 temp files in Downloads".into(),
                     reason: "SubQ Snap safety gate: High risk".into(),
                     risk: RiskLevel::High,

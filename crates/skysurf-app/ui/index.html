@@ -550,10 +550,10 @@
           </div>
           <div class="row">
             <div>
-              <div class="row-label">Allow LAN Connections (0.0.0.0)</div>
-              <div class="row-hint">Required for a phone or another laptop on your Wi-Fi to reach this PC. Always requires a paired Bearer token.</div>
+              <div class="row-label">Encrypted Remote Transport</div>
+              <div class="row-hint">Plain HTTP stays bound to 127.0.0.1 only. Connect a phone or another laptop through Tailscale, an SSH tunnel, or a local TLS reverse proxy.</div>
             </div>
-            <label class="switch"><input type="checkbox" id="remoteLan"><span class="slider"></span></label>
+            <span class="badge mono">Loopback Only</span>
           </div>
         </div>
 
@@ -713,6 +713,10 @@
 
   let cfg = null;
   let dirty = false;
+  let draftRev = 0;
+  let saveSeq = 0;
+  let appliedSaveSeq = 0;
+  let lastHistoryRev = null;
   let modalMode = null; // { kind: "llm" | "decision", editId: string | null }
   let lastPairUri = "";
 
@@ -736,6 +740,11 @@
   function setDirty(v) {
     dirty = v;
     $("dirtyBadge").style.display = v ? "inline-flex" : "none";
+  }
+
+  function markDirty() {
+    draftRev++;
+    setDirty(true);
   }
 
   async function api(method, path, body) {
@@ -801,7 +810,7 @@
       row.querySelector('[data-act="use"]')?.addEventListener("click", () => {
         cfg.providers.active_llm_id = p.id;
         syncLocalActive();
-        setDirty(true);
+        markDirty();
         renderAll();
       });
       row.querySelector('[data-act="edit"]').addEventListener("click", () => openModal("llm", p.id));
@@ -811,7 +820,7 @@
           cfg.providers.active_llm_id = cfg.providers.llm_providers[0].id;
         }
         syncLocalActive();
-        setDirty(true);
+        markDirty();
         renderAll();
       });
       llmList.appendChild(row);
@@ -844,7 +853,7 @@
       row.querySelector('[data-act="use"]')?.addEventListener("click", () => {
         cfg.providers.active_decision_id = p.id;
         syncLocalActive();
-        setDirty(true);
+        markDirty();
         renderAll();
       });
       row.querySelector('[data-act="edit"]').addEventListener("click", () => openModal("decision", p.id));
@@ -854,7 +863,7 @@
           cfg.providers.active_decision_id = cfg.providers.decision_providers[0].id;
         }
         syncLocalActive();
-        setDirty(true);
+        markDirty();
         renderAll();
       });
       decList.appendChild(row);
@@ -873,7 +882,6 @@
     $("remoteName").value = cfg.remote.device_name || "";
     $("remotePort").value = cfg.remote.port || 47821;
     $("remoteEnabled").checked = !!cfg.remote.enabled;
-    $("remoteLan").checked = !!cfg.remote.bind_lan;
     renderPairedDevices();
 
     // Behavior & Safety
@@ -922,7 +930,7 @@
       chip.innerHTML = `${esc(term)} <button title="Remove">&times;</button>`;
       chip.querySelector("button").addEventListener("click", () => {
         cfg.voice.dictionary.splice(idx, 1);
-        setDirty(true);
+        markDirty();
         renderDictionary();
         $("statVoiceSub").textContent = cfg.voice.dictionary.length + " custom terms";
       });
@@ -944,9 +952,17 @@
       }
     }
     if (added > 0) {
-      setDirty(true);
+      markDirty();
       renderDictionary();
       $("statVoiceSub").textContent = cfg.voice.dictionary.length + " custom terms";
+    }
+  }
+
+  async function refreshPairedDevicesOnly() {
+    const cfgRes = await api("GET", "/api/v1/config");
+    if (cfg && cfgRes.config && cfgRes.config.remote) {
+      cfg.remote.paired_devices = cfgRes.config.remote.paired_devices || [];
+      renderPairedDevices();
     }
   }
 
@@ -970,7 +986,8 @@
           try {
             await api("DELETE", "/api/v1/pair/devices/" + encodeURIComponent(d.id));
             toast("Revoked " + d.name);
-            await refreshAll();
+            await refreshPairedDevicesOnly();
+            await refreshStatus();
           } catch (e) { toast("Revoke failed: " + e.message); }
         });
         wrap.appendChild(row);
@@ -978,8 +995,8 @@
     }
     const port = cfg.remote.port || 47821;
     $("apiSnippet").textContent =
-`# Remote API example (from paired phone or laptop):
-curl -X POST http://<this-pc-ip>:${port}/api/v1/commands \\
+`# Remote API example (over Tailscale, SSH port forward, or local TLS proxy):
+curl -X POST http://127.0.0.1:${port}/api/v1/commands \\
   -H "Authorization: Bearer <paired_token>" \\
   -H "Content-Type: application/json" \\
   -d '{"command":"Open Spotify and play focus music"}'`;
@@ -1037,6 +1054,7 @@ curl -X POST http://<this-pc-ip>:${port}/api/v1/commands \\
         }
       }
     } else if (isLlm) {
+      $("provPreset").value = "vercel";
       applyPreset("vercel");
       $("pmKey").value = "";
     } else {
@@ -1073,7 +1091,10 @@ curl -X POST http://<this-pc-ip>:${port}/api/v1/commands \\
     if (!model || !base_url) { toast("Model ID and Base URL are required"); return; }
 
     if (modalMode.kind === "llm") {
-      const kind = modalMode.editId ? (cfg.providers.llm_providers.find((x) => x.id === modalMode.editId)?.kind || "custom") : $("provPreset").value;
+      const preset = LLM_PRESETS[$("provPreset").value] || LLM_PRESETS.custom;
+      const kind = modalMode.editId
+        ? (cfg.providers.llm_providers.find((x) => x.id === modalMode.editId)?.kind || "custom")
+        : preset.kind;
       const item = {
         id: modalMode.editId || ("llm-" + Date.now().toString(36)),
         name, kind, base_url, api_key, model,
@@ -1101,7 +1122,7 @@ curl -X POST http://<this-pc-ip>:${port}/api/v1/commands \\
       }
     }
     syncLocalActive();
-    setDirty(true);
+    markDirty();
     renderAll();
     closeModal();
   });
@@ -1109,7 +1130,8 @@ curl -X POST http://<this-pc-ip>:${port}/api/v1/commands \\
   // Bind form fields back into cfg
   function collectForm() {
     cfg.decision.enabled = $("decEnabled").checked;
-    cfg.decision.fast_route_confidence = parseFloat($("decConf").value) || 0.72;
+    const parsedConf = parseFloat($("decConf").value);
+    cfg.decision.fast_route_confidence = Number.isFinite(parsedConf) ? parsedConf : 0.72;
     cfg.llm.screenshot_max_dim = parseInt($("llmMaxDim").value, 10) || 1280;
     cfg.decision.safety_gate_enabled = $("decSafetyGate").checked;
     cfg.decision.verify_completion = $("decVerify").checked;
@@ -1124,13 +1146,14 @@ curl -X POST http://<this-pc-ip>:${port}/api/v1/commands \\
     cfg.remote.device_name = $("remoteName").value.trim() || "My PC";
     cfg.remote.port = parseInt($("remotePort").value, 10) || 47821;
     cfg.remote.enabled = $("remoteEnabled").checked;
-    cfg.remote.bind_lan = $("remoteLan").checked;
+    cfg.remote.bind_lan = false;
 
     cfg.hotkeys.voice_toggle = $("hkVoice").value.trim() || "Alt+Space";
     cfg.hotkeys.text_input = $("hkText").value.trim() || "Ctrl+Alt+Space";
     cfg.hud.bar_position = $("hudPos").value;
     cfg.hotkeys.emergency_double_esc_ms = parseInt($("hkEscMs").value, 10) || 400;
-    cfg.hud.cursor_glide_ms = parseInt($("hudGlideMs").value, 10) || 170;
+    const parsedGlide = parseInt($("hudGlideMs").value, 10);
+    cfg.hud.cursor_glide_ms = Number.isFinite(parsedGlide) && parsedGlide >= 0 ? parsedGlide : 170;
     cfg.general.max_steps = parseInt($("genMaxSteps").value, 10) || 16;
     cfg.hud.show_agent_cursor = $("hudCursor").checked;
     cfg.general.start_on_login = $("genStartup").checked;
@@ -1151,7 +1174,7 @@ curl -X POST http://<this-pc-ip>:${port}/api/v1/commands \\
         return;
       }
       collectForm();
-      setDirty(true);
+      markDirty();
       renderAll();
     });
   });
@@ -1161,7 +1184,7 @@ curl -X POST http://<this-pc-ip>:${port}/api/v1/commands \\
     b.addEventListener("click", () => {
       if (!cfg) return;
       cfg.general.mode = b.dataset.mode;
-      setDirty(true);
+      markDirty();
       renderAll();
       saveConfig(true);
     });
@@ -1177,26 +1200,40 @@ curl -X POST http://<this-pc-ip>:${port}/api/v1/commands \\
   $("btnClearTerms").addEventListener("click", () => {
     if (!cfg) return;
     cfg.voice.dictionary = [];
-    setDirty(true);
+    markDirty();
     renderDictionary();
     $("statVoiceSub").textContent = "0 custom terms";
   });
 
   async function saveConfig(silent) {
-    if (!cfg) return;
+    if (!cfg) return false;
     collectForm();
+    const submittedRev = draftRev;
+    const seq = ++saveSeq;
+    const payload = JSON.parse(JSON.stringify(cfg));
     try {
-      const res = await api("PUT", "/api/v1/config", cfg);
-      cfg = res.config;
-      setDirty(false);
-      renderAll();
+      const res = await api("PUT", "/api/v1/config", payload);
+      if (seq > appliedSaveSeq) {
+        appliedSaveSeq = seq;
+        if (draftRev === submittedRev) {
+          cfg = res.config;
+          setDirty(false);
+          renderAll();
+        } else if (res.config && res.config.remote) {
+          // Preserve newer local edits made while this save was in flight.
+          cfg.remote.paired_devices = res.config.remote.paired_devices || [];
+          renderPairedDevices();
+        }
+      }
       if (!silent) {
         toast(res.restart_required
-          ? "Saved. Restart Skysurf to apply LAN/port change."
+          ? "Saved. Restart Skysurf to apply control server port or startup change."
           : "Configuration saved and applied");
       }
+      return true;
     } catch (e) {
       toast("Save failed: " + e.message);
+      return false;
     }
   }
   $("btnSave").addEventListener("click", () => saveConfig(false));
@@ -1205,7 +1242,10 @@ curl -X POST http://<this-pc-ip>:${port}/api/v1/commands \\
   });
 
   $("btnTestAll").addEventListener("click", async () => {
-    if (dirty) await saveConfig(true);
+    if (dirty) {
+      const saved = await saveConfig(true);
+      if (!saved) return;
+    }
     $("btnTestAll").disabled = true;
     $("healthCard").style.display = "flex";
     $("healthResults").innerHTML = '<div class="shimmer">Testing LLM, SubQ Snap 1.3, and AssemblyAI...</div>';
@@ -1252,7 +1292,26 @@ curl -X POST http://<this-pc-ip>:${port}/api/v1/commands \\
   }
   $("btnRunQuick").addEventListener("click", runQuick);
   $("quickCmd").addEventListener("keydown", (e) => { if (e.key === "Enter") runQuick(); });
-  $("btnStopNow").addEventListener("click", () => api("POST", "/api/v1/stop").catch(() => {}));
+  $("btnStopNow").addEventListener("click", async () => {
+    $("btnStopNow").disabled = true;
+    try {
+      const r = await api("POST", "/api/v1/stop");
+      $("liveBanner").style.display = "block";
+      if (r.in_flight) {
+        $("liveBanner").textContent = "Stop requested. Waiting for active desktop action to finish...";
+        toast("Stop requested (active action still finishing)");
+      } else {
+        $("liveBanner").textContent = "Stopped";
+        toast("Emergency stop confirmed");
+      }
+    } catch (e) {
+      $("liveBanner").style.display = "block";
+      $("liveBanner").textContent = "Emergency stop was not confirmed: " + e.message + ". Click Stop to retry.";
+      toast("Emergency stop failed: " + e.message);
+    } finally {
+      $("btnStopNow").disabled = false;
+    }
+  });
 
   $("btnPairStart").addEventListener("click", async () => {
     try {
@@ -1265,12 +1324,20 @@ curl -X POST http://<this-pc-ip>:${port}/api/v1/commands \\
   });
   $("btnCopyPair").addEventListener("click", async () => {
     if (!lastPairUri) return;
-    await navigator.clipboard.writeText(lastPairUri).catch(() => {});
-    toast("Pairing URI copied");
+    try {
+      if (!navigator.clipboard || !navigator.clipboard.writeText) {
+        throw new Error("Clipboard unavailable");
+      }
+      await navigator.clipboard.writeText(lastPairUri);
+      toast("Pairing URI copied");
+    } catch {
+      toast("Clipboard access blocked. Copy the displayed pairing URI manually.");
+    }
   });
 
   async function refreshStatus() {
     const st = await api("GET", "/api/v1/status");
+    if (typeof st.history_rev === "number") lastHistoryRev = st.history_rev;
     $("appVer").textContent = "v" + st.version;
     $("listenAddrBadge").textContent = st.remote.listening_addr;
     $("liveDot").classList.toggle("live", !!st.busy);
@@ -1294,6 +1361,14 @@ curl -X POST http://<this-pc-ip>:${port}/api/v1/commands \\
         $("liveDot").classList.toggle("live", !!d.busy || d.phase === "listening");
         $("liveStatusText").textContent = d.busy ? (d.headline || "Working...") : (d.phase === "listening" ? "Listening..." : "Ready in tray");
         $("btnStopNow").style.display = d.busy ? "inline-flex" : "none";
+        if (typeof d.history_rev === "number") {
+          if (lastHistoryRev !== null && d.history_rev !== lastHistoryRev) {
+            lastHistoryRev = d.history_rev;
+            refreshStatus().catch(() => {});
+          } else {
+            lastHistoryRev = d.history_rev;
+          }
+        }
       } catch {}
     };
   }

@@ -9,12 +9,19 @@ pub const VK_SHIFT: u32 = 0x10;
 pub const VK_CONTROL: u32 = 0x11;
 pub const VK_MENU: u32 = 0x12;
 pub const VK_LWIN: u32 = 0x5B;
+pub const VK_RWIN: u32 = 0x5C;
+pub const VK_LSHIFT: u32 = 0xA0;
+pub const VK_RSHIFT: u32 = 0xA1;
+pub const VK_LCONTROL: u32 = 0xA2;
+pub const VK_RCONTROL: u32 = 0xA3;
+pub const VK_LMENU: u32 = 0xA4;
+pub const VK_RMENU: u32 = 0xA5;
 pub const VK_RETURN: u32 = 0x0D;
 
 fn is_modifier(vk: u32) -> bool {
     matches!(
         vk,
-        VK_SHIFT | VK_CONTROL | VK_MENU | VK_LWIN | 0x5C | 0xA0..=0xA5
+        VK_SHIFT | VK_CONTROL | VK_MENU | VK_LWIN | VK_RWIN | VK_LSHIFT..=VK_RMENU
     )
 }
 
@@ -22,10 +29,16 @@ fn is_modifier(vk: u32) -> bool {
 fn extra_key_name_to_vk(name: &str) -> Option<u32> {
     let n = name.replace([' ', '_', '-'], "");
     let vk = match n.as_str() {
-        "windows" | "start" | "cmd" | "command" | "os" => VK_LWIN,
-        "option" | "menu_alt" | "lalt" | "ralt" | "altgr" => VK_MENU,
-        "lctrl" | "rctrl" | "ctl" => VK_CONTROL,
-        "lshift" | "rshift" => VK_SHIFT,
+        "windows" | "start" | "cmd" | "command" | "os" | "lwin" | "leftwin" => VK_LWIN,
+        "rwin" | "rightwin" => VK_RWIN,
+        "option" | "menualt" => VK_MENU,
+        "lalt" | "leftalt" | "lmenu" => VK_LMENU,
+        "ralt" | "rightalt" | "rmenu" | "altgr" => VK_RMENU,
+        "ctl" => VK_CONTROL,
+        "lctrl" | "leftctrl" | "lcontrol" => VK_LCONTROL,
+        "rctrl" | "rightctrl" | "rcontrol" => VK_RCONTROL,
+        "lshift" | "leftshift" => VK_LSHIFT,
+        "rshift" | "rightshift" => VK_RSHIFT,
         "pageup" | "prior" => 0x21,
         "pagedown" | "next" => 0x22,
         "escape" => 0x1B,

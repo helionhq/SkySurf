@@ -51,14 +51,19 @@ pub(crate) struct Shared {
     pub hud_dirty: AtomicBool,
     pub overlay_dirty: AtomicBool,
     pub pending_settings: Mutex<Option<(Config, PathBuf)>>,
-    /// Monitor (`HMONITOR`, bounds) that normalized coordinates refer to (last capture).
+    /// Monitor (`HMONITOR`, full monitor bounds) that the overlay and last capture belong to.
     pub active_monitor: Mutex<Option<(isize, Rect)>>,
+    /// Active physical coordinate bounds (either the full monitor or a zoomed crop committed
+    /// by the current run).
+    pub active_capture_bounds: Mutex<Option<Rect>>,
     /// Whether Skysurf's HUD/overlay is currently on screen.
-    pub own_ui_visible: AtomicBool,
+    pub own_ui_visible: Arc<AtomicBool>,
     pub capture: CaptureWorker,
     uia: UiaWorker,
     user_override: AtomicBool,
     last_agent_pos: AtomicI64,
+    /// Per-run cancellation flag checked during glides, drags, scrolls, typing, and shell calls.
+    action_cancel: Mutex<Option<Arc<AtomicBool>>>,
     motion: tokio::sync::Mutex<()>,
 }
 
@@ -88,7 +93,7 @@ impl Shared {
         }
     }
 
-    /// Monitor handle + bounds for normalized coordinates (last captured, else active now).
+    /// Monitor handle + full bounds for HUD/overlay placement (last committed, else active now).
     pub fn coord_monitor(&self) -> (isize, Rect) {
         if let Some(m) = *self.active_monitor.lock() {
             return m;
@@ -97,8 +102,40 @@ impl Shared {
         (h, capture::monitor_info(h).bounds)
     }
 
+    /// Physical coordinate bounds for `0..1000` input mapping (active zoomed crop if set,
+    /// otherwise the committed/live monitor bounds).
+    pub fn coord_bounds(&self) -> Rect {
+        if let Some(b) = *self.active_capture_bounds.lock() {
+            return b;
+        }
+        self.coord_monitor().1
+    }
+
     fn mapper(&self) -> CoordMapper {
+        CoordMapper::new(self.coord_bounds(), capture::virtual_desktop())
+    }
+
+    fn overlay_mapper(&self) -> CoordMapper {
         CoordMapper::new(self.coord_monitor().1, capture::virtual_desktop())
+    }
+
+    fn is_action_cancelled(&self) -> bool {
+        self.action_cancel
+            .lock()
+            .as_ref()
+            .is_some_and(|c| c.load(Ordering::Acquire))
+    }
+
+    fn current_cancel_flag(&self) -> Option<Arc<AtomicBool>> {
+        self.action_cancel.lock().clone()
+    }
+
+    fn clipboard_owner_isize(&self) -> Result<isize> {
+        let h = self.ctrl_hwnd.load(Ordering::Acquire);
+        if h == 0 {
+            bail!("Skysurf shell window is not running; cannot own clipboard");
+        }
+        Ok(h)
     }
 }
 
@@ -129,6 +166,8 @@ impl WinPlatformBackend {
             max_steps: config.general.max_steps,
             ..HudState::default()
         };
+        let own_ui_visible = Arc::new(AtomicBool::new(false));
+        let capture_worker = CaptureWorker::new(own_ui_visible.clone());
         let shared = Arc::new(Shared {
             config: RwLock::new(config),
             events: tx,
@@ -140,11 +179,13 @@ impl WinPlatformBackend {
             overlay_dirty: AtomicBool::new(false),
             pending_settings: Mutex::new(None),
             active_monitor: Mutex::new(None),
-            own_ui_visible: AtomicBool::new(false),
-            capture: CaptureWorker::new(),
+            active_capture_bounds: Mutex::new(None),
+            own_ui_visible,
+            capture: capture_worker,
             uia: UiaWorker::new(),
             user_override: AtomicBool::new(false),
             last_agent_pos: AtomicI64::new(NO_POS),
+            action_cancel: Mutex::new(None),
             motion: tokio::sync::Mutex::new(()),
         });
         Ok((Self { shared }, rx))
@@ -202,8 +243,42 @@ impl WinPlatformBackend {
 
     // ---- motion helpers -------------------------------------------------------------------
 
-    /// Glides the agent cursor (and optionally the OS pointer) to normalized `(nx, ny)`.
-    /// Detects the user grabbing the mouse mid-motion and aborts with `user_override` set.
+    fn check_not_cancelled(&self) -> Result<()> {
+        if self.shared.is_action_cancelled() {
+            bail!("Action cancelled");
+        }
+        Ok(())
+    }
+
+    /// Checks whether the user physically moved the pointer away from `expected` past the
+    /// configured override threshold.
+    fn check_mouse_takeover(&self, expected: (i32, i32)) -> Result<()> {
+        let (threshold, pause_on_override) = {
+            let c = self.shared.config.read();
+            (
+                c.general.user_override_threshold_px.max(8),
+                c.general.pause_on_user_mouse_override,
+            )
+        };
+        if !pause_on_override {
+            return Ok(());
+        }
+        let actual = input::cursor_pos();
+        if (actual.0 - expected.0)
+            .abs()
+            .max((actual.1 - expected.1).abs())
+            > threshold
+        {
+            self.shared.user_override.store(true, Ordering::Release);
+            self.shared.last_agent_pos.store(NO_POS, Ordering::Release);
+            bail!("User moved the mouse, pausing agent control");
+        }
+        Ok(())
+    }
+
+    /// Glides the agent cursor (and optionally the OS pointer) to normalized `(nx, ny)` in
+    /// the current capture bounds. Returns the final physical target position `(px, py)`.
+    /// Detects both cancellation and physical mouse takeover mid-motion.
     async fn glide(
         &self,
         nx: f32,
@@ -211,7 +286,8 @@ impl WinPlatformBackend {
         move_os: bool,
         label: Option<&str>,
         duration_ms: u64,
-    ) -> Result<()> {
+    ) -> Result<(i32, i32)> {
+        self.check_not_cancelled()?;
         let sh = &self.shared;
         let (threshold, pause_on_override, show_cursor) = {
             let c = sh.config.read();
@@ -222,12 +298,14 @@ impl WinPlatformBackend {
             )
         };
         let mapper = sh.mapper();
+        let ov_mapper = sh.overlay_mapper();
         let target = mapper.norm_to_physical(nx, ny);
+        let (ov_tx, ov_ty) = ov_mapper.physical_to_norm(target.0, target.1);
 
         let start = if move_os {
             let now = input::cursor_pos();
             let last = sh.last_agent_pos.load(Ordering::Acquire);
-            if move_os && pause_on_override && last != NO_POS {
+            if pause_on_override && last != NO_POS {
                 let (lx, ly) = unpack(last);
                 if (now.0 - lx).abs().max((now.1 - ly).abs()) > threshold {
                     sh.user_override.store(true, Ordering::Release);
@@ -239,7 +317,7 @@ impl WinPlatformBackend {
         } else {
             let ov = sh.overlay.lock();
             if ov.cursor.visible {
-                mapper.norm_to_physical(ov.cursor.x, ov.cursor.y)
+                ov_mapper.norm_to_physical(ov.cursor.x, ov.cursor.y)
             } else {
                 input::cursor_pos()
             }
@@ -250,7 +328,7 @@ impl WinPlatformBackend {
             let (fx, fy) = if ov.cursor.visible {
                 (ov.cursor.x, ov.cursor.y)
             } else {
-                mapper.physical_to_norm(start.0, start.1)
+                ov_mapper.physical_to_norm(start.0, start.1)
             };
             let c = &mut ov.cursor;
             c.visible = show_cursor;
@@ -258,8 +336,8 @@ impl WinPlatformBackend {
             c.from_y = fy;
             c.x = fx;
             c.y = fy;
-            c.target_x = nx;
-            c.target_y = ny;
+            c.target_x = ov_tx;
+            c.target_y = ov_ty;
             c.move_started_ms = now_epoch_ms();
             c.move_duration_ms = duration_ms;
             c.action_tag = label.map(str::to_string);
@@ -270,53 +348,47 @@ impl WinPlatformBackend {
         let mut expected = start;
         for i in 1..=steps {
             tokio::time::sleep(Duration::from_millis(16)).await;
+            self.check_not_cancelled()?;
             let t = ease_in_out(i as f32 / steps as f32);
             let px = start.0 + ((target.0 - start.0) as f32 * t).round() as i32;
             let py = start.1 + ((target.1 - start.1) as f32 * t).round() as i32;
             if move_os {
-                let actual = input::cursor_pos();
-                if pause_on_override
-                    && (actual.0 - expected.0)
-                        .abs()
-                        .max((actual.1 - expected.1).abs())
-                        > threshold
-                {
-                    sh.user_override.store(true, Ordering::Release);
-                    sh.last_agent_pos.store(NO_POS, Ordering::Release);
-                    bail!("User moved the mouse, pausing agent control");
-                }
+                self.check_mouse_takeover(expected)?;
                 input::move_abs(&mapper, px, py)?;
                 expected = (px, py);
             }
-            let (cx, cy) = mapper.physical_to_norm(px, py);
+            let (cx, cy) = ov_mapper.physical_to_norm(px, py);
             let mut ov = sh.overlay.lock();
             ov.cursor.x = cx;
             ov.cursor.y = cy;
         }
+        self.check_not_cancelled()?;
         if move_os {
+            self.check_mouse_takeover(expected)?;
             input::move_abs(&mapper, target.0, target.1)?;
             sh.last_agent_pos
                 .store(pack(target.0, target.1), Ordering::Release);
         }
         {
             let mut ov = sh.overlay.lock();
-            ov.cursor.x = nx;
-            ov.cursor.y = ny;
+            ov.cursor.x = ov_tx;
+            ov.cursor.y = ov_ty;
         }
         sh.notify_overlay();
-        Ok(())
+        Ok(target)
     }
 
     fn glide_ms(&self) -> u64 {
         self.shared.config.read().hud.cursor_glide_ms.clamp(0, 2000)
     }
 
-    fn push_ripple(&self, nx: f32, ny: f32, button: MouseButton, double_click: bool) {
+    fn push_ripple(&self, px: i32, py: i32, button: MouseButton, double_click: bool) {
+        let (ox, oy) = self.shared.overlay_mapper().physical_to_norm(px, py);
         {
             let mut ov = self.shared.overlay.lock();
             ov.ripples.push(ClickRipple {
-                x: nx,
-                y: ny,
+                x: ox,
+                y: oy,
                 button,
                 double_click,
                 created_at_ms: now_epoch_ms(),
@@ -332,6 +404,7 @@ impl WinPlatformBackend {
     async fn type_short(&self, text: &str) -> Result<()> {
         let chars: Vec<char> = text.chars().collect();
         for chunk in chars.chunks(16) {
+            self.check_not_cancelled()?;
             let inputs: Vec<_> = chunk.iter().flat_map(|&c| input::char_inputs(c)).collect();
             input::send_inputs(&inputs)?;
             tokio::time::sleep(Duration::from_millis(2)).await;
@@ -340,14 +413,20 @@ impl WinPlatformBackend {
     }
 
     async fn type_via_clipboard(&self, text: &str) -> Result<()> {
+        self.check_not_cancelled()?;
+        let owner_raw = self.shared.clipboard_owner_isize()?;
         let saved = os_actions::get_clipboard().ok();
-        os_actions::set_clipboard(text)?;
+        os_actions::set_clipboard(hwnd_from(owner_raw), text)?;
         tokio::time::sleep(Duration::from_millis(30)).await;
-        let res = input::press_chord(&[input::VK_CONTROL, 0x56]);
+        let res = if self.shared.is_action_cancelled() {
+            Err(anyhow!("Action cancelled"))
+        } else {
+            input::press_chord(&[input::VK_CONTROL, 0x56])
+        };
         // Give the target time to read the clipboard before restoring it.
         tokio::time::sleep(Duration::from_millis(180)).await;
         if let Some(prev) = saved.filter(|s| !s.is_empty()) {
-            if let Err(e) = os_actions::set_clipboard(&prev) {
+            if let Err(e) = os_actions::set_clipboard(hwnd_from(owner_raw), &prev) {
                 tracing::debug!("failed to restore clipboard: {e}");
             }
         }
@@ -366,8 +445,9 @@ impl PlatformBackend for WinPlatformBackend {
         let sh = &self.shared;
         let hmon = capture::active_monitor_handle();
         let bounds = capture::monitor_info(hmon).bounds;
-        *sh.active_monitor.lock() = Some((hmon, bounds));
-        let force_gdi = !sh.capture.own_ui_excluded() && sh.own_ui_visible.load(Ordering::Acquire);
+        // Do NOT mutate active_monitor here: a cancelled run's recapture must not overwrite
+        // the monitor used by a replacement run. The engine commits accepted capture bounds
+        // via `commit_capture_bounds`.
         sh.capture
             .capture(CaptureParams {
                 hmon,
@@ -375,7 +455,6 @@ impl PlatformBackend for WinPlatformBackend {
                 max_dim,
                 jpeg_quality,
                 region,
-                force_gdi,
             })
             .await
     }
@@ -392,8 +471,12 @@ impl PlatformBackend for WinPlatformBackend {
         os_actions::list_windows()
     }
 
-    async fn capture_ui_elements(&self, capture_bounds: Rect) -> Vec<UiElement> {
-        self.shared.uia.capture(capture_bounds).await
+    async fn capture_ui_elements(
+        &self,
+        capture_bounds: Rect,
+        expected_hwnd: Option<u64>,
+    ) -> Vec<UiElement> {
+        self.shared.uia.capture(capture_bounds, expected_hwnd).await
     }
 
     fn cursor_position(&self) -> (i32, i32) {
@@ -409,7 +492,8 @@ impl PlatformBackend for WinPlatformBackend {
     ) -> Result<()> {
         let _g = self.shared.motion.lock().await;
         self.glide(nx, ny, move_os_pointer, label, self.glide_ms())
-            .await
+            .await?;
+        Ok(())
     }
 
     async fn click(
@@ -421,10 +505,14 @@ impl PlatformBackend for WinPlatformBackend {
         label: Option<&str>,
     ) -> Result<()> {
         let _g = self.shared.motion.lock().await;
-        self.glide(nx, ny, true, label, self.glide_ms()).await?;
+        let expected = self.glide(nx, ny, true, label, self.glide_ms()).await?;
         tokio::time::sleep(Duration::from_millis(25)).await;
+        self.check_not_cancelled()?;
+        self.check_mouse_takeover(expected)?;
         let clicks = clicks.clamp(1, 3);
         for i in 0..clicks {
+            self.check_not_cancelled()?;
+            self.check_mouse_takeover(expected)?;
             input::button(button, true)?;
             tokio::time::sleep(Duration::from_millis(12)).await;
             input::button(button, false)?;
@@ -432,7 +520,7 @@ impl PlatformBackend for WinPlatformBackend {
                 tokio::time::sleep(Duration::from_millis(45)).await;
             }
         }
-        self.push_ripple(nx, ny, button, clicks > 1);
+        self.push_ripple(expected.0, expected.1, button, clicks > 1);
         Ok(())
     }
 
@@ -445,33 +533,53 @@ impl PlatformBackend for WinPlatformBackend {
         label: Option<&str>,
     ) -> Result<()> {
         let _g = self.shared.motion.lock().await;
-        self.glide(from_x, from_y, true, label, self.glide_ms())
+        let expected = self
+            .glide(from_x, from_y, true, label, self.glide_ms())
             .await?;
         tokio::time::sleep(Duration::from_millis(40)).await;
+        self.check_not_cancelled()?;
+        self.check_mouse_takeover(expected)?;
         input::button(MouseButton::Left, true)?;
         tokio::time::sleep(Duration::from_millis(60)).await;
-        {
-            let mut ov = self.shared.overlay.lock();
-            ov.drag_trails.push(DragTrail {
-                from_x,
-                from_y,
-                to_x,
-                to_y,
-                created_at_ms: now_epoch_ms(),
-                duration_ms: 900,
-            });
+
+        let drag_res: Result<()> = async {
+            self.check_not_cancelled()?;
+            self.check_mouse_takeover(expected)?;
+            let mapper = self.shared.mapper();
+            let ov_mapper = self.shared.overlay_mapper();
+            let p0 = mapper.norm_to_physical(from_x, from_y);
+            let p1 = mapper.norm_to_physical(to_x, to_y);
+            let (ox0, oy0) = ov_mapper.physical_to_norm(p0.0, p0.1);
+            let (ox1, oy1) = ov_mapper.physical_to_norm(p1.0, p1.1);
+            {
+                let mut ov = self.shared.overlay.lock();
+                ov.drag_trails.push(DragTrail {
+                    from_x: ox0,
+                    from_y: oy0,
+                    to_x: ox1,
+                    to_y: oy1,
+                    created_at_ms: now_epoch_ms(),
+                    duration_ms: 900,
+                });
+            }
+            let end_pos = self.glide(to_x, to_y, true, label, 380).await?;
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            self.check_not_cancelled()?;
+            self.check_mouse_takeover(end_pos)?;
+            Ok(())
         }
-        let moved = self.glide(to_x, to_y, true, label, 380).await;
-        tokio::time::sleep(Duration::from_millis(60)).await;
-        // Always release the button, even if the user interrupted the motion.
+        .await;
+
+        // Always release the mouse button, even on cancellation or takeover.
         let released = input::button(MouseButton::Left, false);
-        moved?;
+        drag_res?;
         released?;
         self.shared.notify_overlay();
         Ok(())
     }
 
     async fn type_text(&self, text: &str, submit: bool) -> Result<()> {
+        self.check_not_cancelled()?;
         if text.chars().count() > 80 {
             self.type_via_clipboard(text).await?;
         } else {
@@ -479,23 +587,43 @@ impl PlatformBackend for WinPlatformBackend {
         }
         if submit {
             tokio::time::sleep(Duration::from_millis(40)).await;
+            self.check_not_cancelled()?;
             input::key_tap(input::VK_RETURN)?;
         }
         Ok(())
     }
 
     async fn press_keys(&self, keys: &str) -> Result<()> {
+        self.check_not_cancelled()?;
         let vks = input::parse_key_chord(keys)?;
         input::press_chord(&vks)
     }
 
-    async fn scroll(&self, nx: f32, ny: f32, delta_y: i32, delta_x: i32) -> Result<()> {
+    async fn scroll(
+        &self,
+        nx: Option<f32>,
+        ny: Option<f32>,
+        delta_y: i32,
+        delta_x: i32,
+    ) -> Result<()> {
         let _g = self.shared.motion.lock().await;
-        self.glide(nx, ny, true, None, (self.glide_ms() / 2).max(60))
-            .await?;
+        self.check_not_cancelled()?;
+        let expected = match (nx, ny) {
+            (Some(x), Some(y)) => {
+                let pos = self
+                    .glide(x, y, true, None, (self.glide_ms() / 2).max(60))
+                    .await?;
+                Some(pos)
+            }
+            _ => None, // Send wheel input directly at the current OS pointer without moving it.
+        };
         for (delta, horizontal) in [(delta_y, false), (delta_x, true)] {
             let notches = delta.clamp(-50, 50);
             for _ in 0..notches.unsigned_abs() {
+                self.check_not_cancelled()?;
+                if let Some(exp) = expected {
+                    self.check_mouse_takeover(exp)?;
+                }
                 input::wheel(notches.signum() * input::WHEEL_DELTA, horizontal)?;
                 tokio::time::sleep(Duration::from_millis(14)).await;
             }
@@ -540,14 +668,16 @@ impl PlatformBackend for WinPlatformBackend {
     }
 
     fn set_clipboard(&self, text: &str) -> Result<()> {
-        os_actions::set_clipboard(text)
+        let owner = hwnd_from(self.shared.clipboard_owner_isize()?);
+        os_actions::set_clipboard(owner, text)
     }
 
     async fn run_command(&self, command: &str, shell: &str) -> Result<CommandOutput> {
         if !self.shared.config.read().safety.allow_shell_tool {
             bail!("Shell commands are disabled (safety.allow_shell_tool = false)");
         }
-        os_actions::run_command(command, shell).await
+        let cancel = self.shared.current_cancel_flag();
+        os_actions::run_command(command, shell, cancel).await
     }
 
     fn update_hud(&self, state: HudState) {
@@ -598,5 +728,21 @@ impl PlatformBackend for WinPlatformBackend {
 
     fn take_user_mouse_override(&self) -> bool {
         self.shared.user_override.swap(false, Ordering::AcqRel)
+    }
+
+    fn set_action_cancel(&self, cancel: Option<Arc<AtomicBool>>) {
+        *self.shared.action_cancel.lock() = cancel;
+    }
+
+    fn reset_coord_context(&self) {
+        *self.shared.active_monitor.lock() = None;
+        *self.shared.active_capture_bounds.lock() = None;
+    }
+
+    fn commit_capture_bounds(&self, bounds: Rect) {
+        let hmon = capture::monitor_handle_for_rect(bounds);
+        let mon_bounds = capture::monitor_info(hmon).bounds;
+        *self.shared.active_monitor.lock() = Some((hmon, mon_bounds));
+        *self.shared.active_capture_bounds.lock() = Some(bounds);
     }
 }

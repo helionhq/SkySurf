@@ -32,9 +32,9 @@ SPEED & PARALLEL TOOL CALLING RULES:
    - Use `focus_window` to jump to an already-open window.
    - Use `press_keys` for standard Windows shortcuts (`ctrl+l`, `ctrl+f`, `ctrl+s`, `alt+f4`, `win+i`, etc.).
 {shell_note}
-2. BATCH deterministic consecutive micro-steps in PARALLEL in ONE turn whenever safe!
-   - Example: `[click(search_box, label="Search bar"), type_text("dark mode", submit=true)]` in a single turn!
-   - Do NOT batch past an unknown screen transition (e.g., wait for the next screenshot after opening a new page/dialog).
+2. BATCH independent non-dependent calls in PARALLEL in ONE turn whenever safe!
+   - Example: multiple `annotate` calls in one turn (`[highlight_box(...), arrow(...), callout(...)]`), or `open_app` + `annotate`.
+   - Do NOT batch dependent typing/Enter with a click that establishes focus: click first, verify the updated focus/screenshot on the next turn, then type or submit.
 3. ALWAYS supply a crisp 2-4 word `label` on `click`, `move_mouse`, and `drag` calls so Skysurf shows what you are doing live in the status bar and cursor tag.
 4. ON-SCREEN DRAWING & TEXT ANNOTATIONS (USE FREELY WHENEVER HELPFUL):
    - You can draw directly on the user's screen and write floating text explanations right next to whatever you are talking about!

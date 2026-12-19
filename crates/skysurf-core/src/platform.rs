@@ -1,10 +1,25 @@
 use crate::actions::{Annotation, MediaCommand, MouseButton, WindowCommand};
 use crate::hud::{HudState, OverlayState};
 use crate::types::{MonitorInfo, Rect, ScreenFrame, UiElement, WindowInfo};
-use anyhow::Result;
+use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 use parking_lot::Mutex;
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
+
+/// Standard valid 1x1 gray JFIF JPEG fixture used by `MockPlatformBackend`.
+const MOCK_VALID_1X1_JPEG: &[u8] = &[
+    0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46, 0x00, 0x01, 0x01, 0x01, 0x00, 0x48,
+    0x00, 0x48, 0x00, 0x00, 0xFF, 0xDB, 0x00, 0x43, 0x00, 0x08, 0x06, 0x06, 0x07, 0x06, 0x05, 0x08,
+    0x07, 0x07, 0x07, 0x09, 0x09, 0x08, 0x0A, 0x0C, 0x14, 0x0D, 0x0C, 0x0B, 0x0B, 0x0C, 0x19, 0x12,
+    0x13, 0x0F, 0x14, 0x1D, 0x1A, 0x1F, 0x1E, 0x1D, 0x1A, 0x1C, 0x1C, 0x20, 0x24, 0x2E, 0x27, 0x20,
+    0x22, 0x2C, 0x23, 0x1C, 0x1C, 0x28, 0x37, 0x29, 0x2C, 0x30, 0x31, 0x34, 0x34, 0x34, 0x1F, 0x27,
+    0x39, 0x3D, 0x38, 0x32, 0x3C, 0x2E, 0x33, 0x34, 0x32, 0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x01,
+    0x00, 0x01, 0x01, 0x01, 0x11, 0x00, 0xFF, 0xC4, 0x00, 0x14, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x08, 0xFF, 0xC4, 0x00, 0x14,
+    0x10, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00, 0x7F, 0x00, 0xFF, 0xD9,
+];
 
 /// Output from executing a local shell command.
 #[derive(Debug, Clone)]
@@ -36,7 +51,12 @@ pub trait PlatformBackend: Send + Sync {
     fn list_windows(&self) -> Vec<WindowInfo>;
 
     /// Extracts interactive UI Automation elements from the foreground window.
-    async fn capture_ui_elements(&self, capture_bounds: Rect) -> Vec<UiElement>;
+    /// When `expected_hwnd` is provided, rejects or skips the walk if the foreground window changed.
+    async fn capture_ui_elements(
+        &self,
+        capture_bounds: Rect,
+        expected_hwnd: Option<u64>,
+    ) -> Vec<UiElement>;
 
     /// Current physical cursor position `(x, y)`.
     fn cursor_position(&self) -> (i32, i32);
@@ -76,8 +96,15 @@ pub trait PlatformBackend: Send + Sync {
     /// Sends a keyboard chord (e.g. `"ctrl+c"`, `"alt+tab"`, `"enter"`).
     async fn press_keys(&self, keys: &str) -> Result<()>;
 
-    /// Scrolls the mouse wheel at normalized coordinates `(nx, ny)`.
-    async fn scroll(&self, nx: f32, ny: f32, delta_y: i32, delta_x: i32) -> Result<()>;
+    /// Scrolls the mouse wheel at optional normalized coordinates `(nx, ny)`.
+    /// When `nx` or `ny` is `None`, sends wheel input at the current OS pointer without moving it.
+    async fn scroll(
+        &self,
+        nx: Option<f32>,
+        ny: Option<f32>,
+        delta_y: i32,
+        delta_x: i32,
+    ) -> Result<()>;
 
     /// Launches a Windows app or executable by friendly name or path.
     async fn open_app(&self, name_or_path: &str, args: &[String]) -> Result<String>;
@@ -122,6 +149,17 @@ pub trait PlatformBackend: Send + Sync {
     fn take_user_mouse_override(&self) -> bool {
         false
     }
+
+    /// Associates a per-run cancellation flag with the backend so in-flight mouse glides,
+    /// drags, scrolls, typing, and shell commands abort immediately on Stop.
+    fn set_action_cancel(&self, _cancel: Option<Arc<AtomicBool>>) {}
+
+    /// Clears any cached coordinate monitor / crop rectangle at the start of a new command so
+    /// fast commands target the current foreground monitor instead of a stale prior capture.
+    fn reset_coord_context(&self) {}
+
+    /// Updates the active coordinate bounds to the monitor/crop accepted by the current run.
+    fn commit_capture_bounds(&self, _bounds: Rect) {}
 }
 
 /// Recorded mock invocation for deterministic integration tests.
@@ -178,11 +216,11 @@ impl PlatformBackend for MockPlatformBackend {
         if let Some(frame) = self.mock_frame.lock().clone() {
             return Ok(frame);
         }
-        // Minimal valid 1x1 JPEG header placeholder for mock runs
+        // Decodable 1x1 JPEG fixture with truthful dimensions
         Ok(ScreenFrame {
-            jpeg_bytes: vec![0xFF, 0xD8, 0xFF, 0xD9],
-            image_width: 1280,
-            image_height: 720,
+            jpeg_bytes: MOCK_VALID_1X1_JPEG.to_vec(),
+            image_width: 1,
+            image_height: 1,
             capture_bounds: Rect::new(0, 0, 1920, 1080),
             virtual_desktop: Rect::new(0, 0, 1920, 1080),
             luma_signature: vec![64u8; crate::frame_diff::SIGNATURE_LEN],
@@ -206,7 +244,18 @@ impl PlatformBackend for MockPlatformBackend {
         self.mock_windows.lock().clone()
     }
 
-    async fn capture_ui_elements(&self, _capture_bounds: Rect) -> Vec<UiElement> {
+    async fn capture_ui_elements(
+        &self,
+        _capture_bounds: Rect,
+        expected_hwnd: Option<u64>,
+    ) -> Vec<UiElement> {
+        if let Some(expected) = expected_hwnd {
+            if let Some(fg) = self.active_window() {
+                if fg.hwnd != expected {
+                    return Vec::new();
+                }
+            }
+        }
         self.mock_ui_elements.lock().clone()
     }
 
@@ -278,11 +327,18 @@ impl PlatformBackend for MockPlatformBackend {
         Ok(())
     }
 
-    async fn scroll(&self, nx: f32, ny: f32, delta_y: i32, delta_x: i32) -> Result<()> {
-        self.record(
-            "scroll",
-            format!("{nx:.1},{ny:.1} dy={delta_y} dx={delta_x}"),
-        );
+    async fn scroll(
+        &self,
+        nx: Option<f32>,
+        ny: Option<f32>,
+        delta_y: i32,
+        delta_x: i32,
+    ) -> Result<()> {
+        let pos = match (nx, ny) {
+            (Some(x), Some(y)) => format!("{x:.1},{y:.1}"),
+            _ => "cursor".to_string(),
+        };
+        self.record("scroll", format!("{pos} dy={delta_y} dx={delta_x}"));
         Ok(())
     }
 
@@ -298,7 +354,23 @@ impl PlatformBackend for MockPlatformBackend {
 
     async fn focus_window(&self, title_query: &str) -> Result<String> {
         self.record("focus_window", title_query.to_string());
-        Ok(format!("Focused {title_query}"))
+        let q = title_query.to_ascii_lowercase();
+        let mut wins = self.mock_windows.lock();
+        let matched_idx = wins.iter().position(|w| {
+            w.title.to_ascii_lowercase().contains(&q)
+                || w.process_name.to_ascii_lowercase().contains(&q)
+        });
+        let Some(idx) = matched_idx else {
+            return Err(anyhow!("No visible window matching \"{title_query}\""));
+        };
+        let title = wins[idx].title.clone();
+        for (i, w) in wins.iter_mut().enumerate() {
+            w.is_foreground = i == idx;
+            if i == idx {
+                w.is_minimized = false;
+            }
+        }
+        Ok(format!("Focused {title}"))
     }
 
     async fn media_control(&self, cmd: MediaCommand, repeat: u8) -> Result<()> {

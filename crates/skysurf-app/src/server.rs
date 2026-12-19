@@ -1,13 +1,16 @@
 //! Lightweight embedded HTTP/1.1 + SSE control server powering:
 //! 1. The Skysurf App UI (Control Center for API keys, multi-provider switching,
 //!    AssemblyAI custom dictionary terms, hotkeys, and device pairing).
-//! 2. Future multi-device / mobile companion control (`POST /api/v1/commands`,
+//! 2. Multi-device / mobile companion control (`POST /api/v1/commands`,
 //!    `POST /api/v1/stop`, `GET /api/v1/status`, `POST /api/v1/pair/exchange`).
 //!
 //! Security model:
-//! - Binds `127.0.0.1` by default (loopback only). Binds `0.0.0.0` only when the
-//!   user explicitly turns on LAN Remote Control in the App UI.
-//! - Local App UI authenticates with a per-launch 256-bit Bearer token.
+//! - Strictly loopback-only (`127.0.0.1`): plain HTTP is never exposed directly
+//!   on `0.0.0.0` so pairing credentials, bearer tokens, and desktop activity
+//!   never traverse an unencrypted LAN link. Connect remote companions over an
+//!   encrypted tunnel (Tailscale, SSH port forward, or local TLS reverse proxy).
+//! - Local App UI authenticates with a per-launch 256-bit Bearer token accepted
+//!   only from loopback peers.
 //! - Paired mobile/remote devices authenticate with individually revocable 256-bit
 //!   Bearer tokens stored only as SHA-256 hashes in `config.toml`.
 //! - Paired devices can inspect status, run commands, and trigger emergency stop,
@@ -18,19 +21,20 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use skysurf_agent::AgentEngine;
-use skysurf_ai::{ExperientialClient, SubqClient};
+use skysurf_ai::{AssemblyAiClient, ExperientialClient, SubqClient};
 use skysurf_core::{
     constant_time_eq, generate_bearer_token, is_masked_placeholder, mask_secret, now_epoch_ms,
     sanitize_keyterms, sha256_hex, AgentMode, Config, PairedDevice,
 };
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Notify;
+use tokio::sync::{Mutex as AsyncMutex, Notify};
 use tracing::{debug, info, warn};
 
 const APP_HTML: &str = include_str!("../ui/index.html");
@@ -66,15 +70,29 @@ pub trait ControlHooks: Send + Sync {
     fn is_startup_enabled(&self) -> bool;
 }
 
+#[derive(Debug, Clone, Copy)]
+struct RunningListenerState {
+    bound_port: u16,
+    bind_lan: bool,
+}
+
 pub struct ControlState {
     pub engine: Arc<AgentEngine>,
     pub cfg_path: PathBuf,
     pub local_token: String,
     pub hooks: Arc<dyn ControlHooks>,
+    /// Serializes all configuration mutations across HTTP APIs (settings, pairing, revocation,
+    /// startup) and native tray/dialog writers so concurrent saves never overwrite each other.
+    pub config_commit_lock: AsyncMutex<()>,
     history: Mutex<VecDeque<HistoryEntry>>,
+    history_rev: AtomicU64,
     pending_pair: Mutex<Option<PendingPair>>,
+    /// Device IDs revoked in memory whose disk persistence failed and can be retried.
+    pending_disk_revocations: Mutex<HashSet<String>>,
     device_last_seen: Mutex<HashMap<String, u64>>,
     bind_addr: Mutex<SocketAddr>,
+    running_listener: Mutex<Option<RunningListenerState>>,
+    revocation_notify: Notify,
     shutdown: Notify,
 }
 
@@ -85,10 +103,15 @@ impl ControlState {
             cfg_path,
             local_token: generate_bearer_token("sks_"),
             hooks,
+            config_commit_lock: AsyncMutex::new(()),
             history: Mutex::new(VecDeque::with_capacity(MAX_HISTORY_ITEMS)),
+            history_rev: AtomicU64::new(0),
             pending_pair: Mutex::new(None),
+            pending_disk_revocations: Mutex::new(HashSet::new()),
             device_last_seen: Mutex::new(HashMap::new()),
             bind_addr: Mutex::new(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)),
+            running_listener: Mutex::new(None),
+            revocation_notify: Notify::new(),
             shutdown: Notify::new(),
         }
     }
@@ -99,6 +122,11 @@ impl ControlState {
             h.pop_back();
         }
         h.push_front(entry);
+        self.history_rev.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub fn history_revision(&self) -> u64 {
+        self.history_rev.load(Ordering::Relaxed)
     }
 
     pub fn history_snapshot(&self) -> Vec<HistoryEntry> {
@@ -126,29 +154,31 @@ impl ControlServerHandle {
     }
 
     pub fn shutdown(&self) {
+        *self.state.running_listener.lock() = None;
         self.state.shutdown.notify_waiters();
         self.task.abort();
     }
 }
 
-/// Starts the embedded HTTP/1.1 + SSE control server.
-/// If `bind_lan` is true, listens on `0.0.0.0:<port>`; otherwise listens on `127.0.0.1:<port>`
-/// (falling back to an ephemeral localhost port `0` if the configured port is busy for local UI).
+/// Starts the embedded HTTP/1.1 + SSE control server on loopback (`127.0.0.1`).
+/// Plain-HTTP LAN binding (`0.0.0.0`) is intentionally disabled so pairing responses,
+/// bearer credentials, and desktop control traffic are never sent unencrypted on the network.
 pub async fn start_control_server(
     state: Arc<ControlState>,
-    bind_lan: bool,
+    bind_lan_requested: bool,
     preferred_port: u16,
 ) -> Result<ControlServerHandle> {
-    let ip = if bind_lan {
-        IpAddr::V4(Ipv4Addr::UNSPECIFIED)
-    } else {
-        IpAddr::V4(Ipv4Addr::LOCALHOST)
-    };
+    if bind_lan_requested {
+        warn!(
+            "Direct plain-HTTP LAN binding (0.0.0.0) is disabled for security; listening on 127.0.0.1 only. Use Tailscale, SSH port forwarding, or a local TLS reverse proxy for remote devices."
+        );
+    }
+    let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
     let listener = match TcpListener::bind(SocketAddr::new(ip, preferred_port)).await {
         Ok(l) => l,
-        Err(err) if !bind_lan && preferred_port != 0 => {
+        Err(err) if preferred_port != 0 => {
             warn!(port = preferred_port, error = %err, "Preferred port busy; binding ephemeral localhost port");
-            TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+            TcpListener::bind(SocketAddr::new(ip, 0))
                 .await
                 .context("Failed to bind local Skysurf control server")?
         }
@@ -160,7 +190,11 @@ pub async fn start_control_server(
     };
     let addr = listener.local_addr()?;
     *state.bind_addr.lock() = addr;
-    info!(%addr, lan = bind_lan, "Skysurf control server listening");
+    *state.running_listener.lock() = Some(RunningListenerState {
+        bound_port: addr.port(),
+        bind_lan: false,
+    });
+    info!(%addr, "Skysurf control server listening (loopback only)");
 
     let srv_state = state.clone();
     let task = tokio::spawn(async move {
@@ -248,7 +282,11 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<Option<HttpRequest>
         }
         buf.extend_from_slice(&tmp[..n]);
         if let Some(pos) = find_subsequence(&buf, b"\r\n\r\n") {
-            break pos + 4;
+            let end = pos + 4;
+            if end > MAX_HEADER_BYTES {
+                anyhow::bail!("HTTP headers too large");
+            }
+            break end;
         }
         if buf.len() > MAX_HEADER_BYTES {
             anyhow::bail!("HTTP headers too large");
@@ -276,7 +314,9 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<Option<HttpRequest>
             let key = k.trim().to_ascii_lowercase();
             let val = v.trim().to_string();
             if key == "content-length" {
-                content_length = val.parse::<usize>().unwrap_or(0);
+                content_length = val
+                    .parse::<usize>()
+                    .context("invalid Content-Length header")?;
             }
             headers.push((key, val));
         }
@@ -292,7 +332,7 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<Option<HttpRequest>
             .await
             .context("body read timeout")??;
         if n == 0 {
-            break;
+            anyhow::bail!("unexpected EOF before full request body arrived");
         }
         body.extend_from_slice(&tmp[..n]);
         if body.len() > MAX_BODY_BYTES {
@@ -319,6 +359,16 @@ async fn handle_connection(
     peer: SocketAddr,
     state: Arc<ControlState>,
 ) -> Result<()> {
+    // Defense in depth: plain HTTP transport only accepts loopback peers.
+    if !peer.ip().is_loopback() {
+        return write_json(
+            &mut stream,
+            403,
+            &json!({"error": "Plain HTTP control server accepts loopback connections only. Connect remote devices over an encrypted tunnel."}),
+        )
+        .await;
+    }
+
     let Some(req) = read_http_request(&mut stream).await? else {
         return Ok(());
     };
@@ -360,7 +410,7 @@ async fn handle_connection(
     }
 
     // Authenticate every other /api/v1/* endpoint
-    let principal = match authenticate(&req, &state) {
+    let principal = match authenticate(&req, peer, &state) {
         Some(p) => p,
         None => {
             return write_json(
@@ -374,7 +424,7 @@ async fn handle_connection(
 
     // Live SSE event stream
     if req.method == "GET" && req.path == "/api/v1/events" {
-        return handle_sse(&mut stream, &state).await;
+        return handle_sse(&mut stream, &state, &principal).await;
     }
 
     match (req.method.as_str(), req.path.as_str()) {
@@ -383,8 +433,18 @@ async fn handle_connection(
             handle_run_command(&mut stream, &req, &state, &principal).await
         }
         ("POST", "/api/v1/stop") => {
-            state.engine.emergency_stop();
-            write_json(&mut stream, 200, &json!({"ok": true, "stopped": true})).await
+            let in_flight = state.engine.emergency_stop();
+            write_json(
+                &mut stream,
+                200,
+                &json!({
+                    "ok": true,
+                    "cancellation_requested": true,
+                    "stopped": !in_flight,
+                    "in_flight": in_flight,
+                }),
+            )
+            .await
         }
         // Admin-only routes (local App UI session token required)
         ("GET", "/api/v1/config") => {
@@ -458,9 +518,13 @@ async fn handle_connection(
     }
 }
 
-fn authenticate(req: &HttpRequest, state: &ControlState) -> Option<AuthPrincipal> {
+fn authenticate(
+    req: &HttpRequest,
+    peer: SocketAddr,
+    state: &ControlState,
+) -> Option<AuthPrincipal> {
     let token = req.bearer_token()?;
-    if constant_time_eq(token.as_bytes(), state.local_token.as_bytes()) {
+    if peer.ip().is_loopback() && constant_time_eq(token.as_bytes(), state.local_token.as_bytes()) {
         return Some(AuthPrincipal::LocalAdmin);
     }
     let hashed = sha256_hex(token);
@@ -478,6 +542,19 @@ fn authenticate(req: &HttpRequest, state: &ControlState) -> Option<AuthPrincipal
         }
     }
     None
+}
+
+fn is_principal_authorized(principal: &AuthPrincipal, state: &ControlState) -> bool {
+    match principal {
+        AuthPrincipal::LocalAdmin => true,
+        AuthPrincipal::PairedDevice { id, .. } => state
+            .engine
+            .config_snapshot()
+            .remote
+            .paired_devices
+            .iter()
+            .any(|d| d.id == *id),
+    }
 }
 
 async fn handle_status(stream: &mut TcpStream, state: &ControlState) -> Result<()> {
@@ -535,11 +612,12 @@ async fn handle_status(stream: &mut TcpStream, state: &ControlState) -> Result<(
         },
         "remote": {
             "enabled": cfg.remote.enabled,
-            "bind_lan": cfg.remote.bind_lan,
+            "bind_lan": false,
             "listening_addr": addr.to_string(),
             "paired_count": cfg.remote.paired_devices.len(),
         },
         "start_on_login": state.hooks.is_startup_enabled(),
+        "history_rev": state.history_revision(),
         "history": state.history_snapshot(),
     });
     write_json(stream, 200, &body).await
@@ -597,6 +675,18 @@ async fn handle_put_config(
         }
     };
 
+    if incoming.remote.bind_lan {
+        return write_json(
+            stream,
+            400,
+            &json!({"error": "Direct plain-HTTP LAN binding (0.0.0.0) is disabled for security. Keep loopback-only mode and connect remote devices via Tailscale, SSH port forwarding, or a local TLS reverse proxy."}),
+        )
+        .await;
+    }
+
+    // Serialize all config commits so concurrent settings saves, pairings, revocations,
+    // and tray updates always merge against the latest live state.
+    let _commit_guard = state.config_commit_lock.lock().await;
     let current = state.engine.config_snapshot();
 
     // Preserve masked API keys & existing paired device hashes
@@ -656,8 +746,16 @@ async fn handle_put_config(
         .await;
     }
 
-    let restart_required = incoming.remote.bind_lan != current.remote.bind_lan
-        || incoming.remote.port != current.remote.port;
+    // Compare incoming listener configuration against the ACTUAL running listener so a
+    // mismatch keeps reporting restart_required across subsequent saves until restart.
+    let restart_required = if let Some(running) = *state.running_listener.lock() {
+        let effective_lan = incoming.remote.enabled && incoming.remote.bind_lan;
+        !incoming.remote.enabled
+            || effective_lan != running.bind_lan
+            || incoming.remote.port != running.bound_port
+    } else {
+        false
+    };
 
     let report = incoming.validate(state.cfg_path.clone());
     if !report.errors.is_empty() {
@@ -678,6 +776,7 @@ async fn handle_put_config(
         .await;
     }
 
+    state.pending_disk_revocations.lock().clear();
     state.engine.update_config(incoming.clone());
     state.hooks.on_config_saved(&incoming);
     let last_seen = state.device_last_seen.lock().clone();
@@ -740,19 +839,35 @@ async fn handle_test_providers(stream: &mut TcpStream, state: &ControlState) -> 
         }
     };
 
-    let (llm_res, decision_res) = tokio::join!(llm_fut, subq_fut);
-    let voice_res = if cfg.has_voice_key() {
-        json!({
-            "status": "ok",
-            "detail": format!(
-                "Key configured ({}, {} dictionary terms)",
-                cfg.voice.speech_model,
-                cfg.voice.sanitized_dictionary().len()
-            ),
-        })
-    } else {
-        json!({"status": "unconfigured", "detail": "No AssemblyAI API key set"})
+    let voice_fut = async {
+        if !cfg.has_voice_key() {
+            return json!({"status": "unconfigured", "detail": "No AssemblyAI API key set"});
+        }
+        match AssemblyAiClient::new(&cfg) {
+            Ok(client) => {
+                let t = std::time::Instant::now();
+                match client.verify_connection().await {
+                    Ok(info) => json!({
+                        "status": "ok",
+                        "detail": format!(
+                            "{info} ({}, {} dictionary terms)",
+                            cfg.voice.speech_model,
+                            cfg.voice.sanitized_dictionary().len()
+                        ),
+                        "elapsed_ms": t.elapsed().as_millis() as u64,
+                    }),
+                    Err(e) => json!({
+                        "status": "error",
+                        "detail": e.to_string(),
+                        "elapsed_ms": t.elapsed().as_millis() as u64,
+                    }),
+                }
+            }
+            Err(e) => json!({"status": "error", "detail": e.to_string()}),
+        }
     };
+
+    let (llm_res, decision_res, voice_res) = tokio::join!(llm_fut, subq_fut, voice_fut);
 
     write_json(
         stream,
@@ -795,21 +910,16 @@ async fn handle_run_command(
         return write_json(stream, 400, &json!({"error": "command must not be empty"})).await;
     }
 
-    let prev_mode = state.engine.config_snapshot().general.mode;
-    if let Some(m) = body.mode {
-        state.engine.set_mode(m);
-    }
-
     let source = match principal {
         AuthPrincipal::LocalAdmin => "app".to_string(),
         AuthPrincipal::PairedDevice { name, .. } => format!("remote:{name}"),
     };
 
-    let res = state.engine.execute_command(cmd.clone()).await;
-
-    if body.mode.is_some() {
-        state.engine.set_mode(prev_mode);
-    }
+    // Bind any request-specific mode strictly to this command run instead of mutating global mode.
+    let res = state
+        .engine
+        .execute_command_with_mode(cmd.clone(), body.mode)
+        .await;
 
     match res {
         Ok(task) => {
@@ -882,7 +992,7 @@ async fn handle_pair_start(stream: &mut TcpStream, state: &ControlState) -> Resu
             "expires_at_ms": expires_at_ms,
             "pair_uri": pair_uri,
             "port": port,
-            "bind_lan": cfg.remote.bind_lan,
+            "bind_lan": false,
         }),
     )
     .await
@@ -917,15 +1027,20 @@ async fn handle_pair_exchange(
         }
     };
     let provided = body.code.trim().replace([' ', '-'], "");
+
+    // Hold config_commit_lock across verification, disk save, and code consumption so:
+    // 1. Concurrent exchanges can never both redeem the same single-use code.
+    // 2. A failed disk save leaves the code intact and retryable without issuing a phantom token.
+    // 3. Paired device grants never race with settings PUT or revocation writes.
+    let _commit_guard = state.config_commit_lock.lock().await;
     let now = now_epoch_ms();
 
-    let ok = {
+    let code_valid = {
         let mut slot = state.pending_pair.lock();
         match slot.as_mut() {
             Some(p) if now <= p.expires_at_ms => {
                 let expected = p.code.replace('-', "");
                 if constant_time_eq(provided.as_bytes(), expected.as_bytes()) {
-                    *slot = None; // single-use
                     true
                 } else {
                     p.failed_attempts += 1;
@@ -942,7 +1057,7 @@ async fn handle_pair_exchange(
         }
     };
 
-    if !ok {
+    if !code_valid {
         return write_json(
             stream,
             401,
@@ -974,7 +1089,19 @@ async fn handle_pair_exchange(
         paired_at_ms: now,
         last_seen_ms: now,
     });
-    let _ = cfg.save(&state.cfg_path);
+
+    // Persist BEFORE consuming the pairing code, publishing the device, or returning the token.
+    if let Err(e) = cfg.save(&state.cfg_path) {
+        return write_json(
+            stream,
+            500,
+            &json!({"error": format!("Failed to save paired device to config: {e}")}),
+        )
+        .await;
+    }
+
+    *state.pending_pair.lock() = None;
+    state.pending_disk_revocations.lock().clear();
     state.engine.update_config(cfg.clone());
     state.hooks.on_config_saved(&cfg);
 
@@ -997,16 +1124,52 @@ async fn handle_revoke_device(
     device_id: &str,
     state: &ControlState,
 ) -> Result<()> {
+    let _commit_guard = state.config_commit_lock.lock().await;
     let mut cfg = state.engine.config_snapshot();
     let before = cfg.remote.paired_devices.len();
     cfg.remote.paired_devices.retain(|d| d.id != device_id);
-    if cfg.remote.paired_devices.len() == before {
+    let removed_live = cfg.remote.paired_devices.len() != before;
+    let retrying_pending =
+        !removed_live && state.pending_disk_revocations.lock().contains(device_id);
+
+    if !removed_live && !retrying_pending {
         return write_json(stream, 404, &json!({"error": "Device not found"})).await;
     }
-    let _ = cfg.save(&state.cfg_path);
-    state.engine.update_config(cfg.clone());
+
+    // Revoke in-memory immediately and close any open SSE streams for this device.
+    if removed_live {
+        state.engine.update_config(cfg.clone());
+        state.revocation_notify.notify_waiters();
+    }
+
+    if let Err(e) = cfg.save(&state.cfg_path) {
+        state
+            .pending_disk_revocations
+            .lock()
+            .insert(device_id.to_string());
+        return write_json(
+            stream,
+            500,
+            &json!({
+                "ok": false,
+                "revoked_in_memory": true,
+                "persisted": false,
+                "error": format!(
+                    "Device access revoked for this session, but saving config failed ({e}). Retry revoking before restarting Skysurf."
+                ),
+            }),
+        )
+        .await;
+    }
+
+    state.pending_disk_revocations.lock().clear();
     state.hooks.on_config_saved(&cfg);
-    write_json(stream, 200, &json!({"ok": true, "revoked": device_id})).await
+    write_json(
+        stream,
+        200,
+        &json!({"ok": true, "revoked": device_id, "persisted": true}),
+    )
+    .await
 }
 
 #[derive(Deserialize)]
@@ -1030,44 +1193,96 @@ async fn handle_toggle_startup(
             .await;
         }
     };
+
+    let _commit_guard = state.config_commit_lock.lock().await;
+    let prev_enabled = state.hooks.is_startup_enabled();
     if let Err(e) = state.hooks.set_startup_enabled(body.enabled) {
         return write_json(stream, 500, &json!({"error": e.to_string()})).await;
     }
     let mut cfg = state.engine.config_snapshot();
     cfg.general.start_on_login = body.enabled;
-    let _ = cfg.save(&state.cfg_path);
+    if let Err(save_err) = cfg.save(&state.cfg_path) {
+        // Restore previous Windows startup entry so registry and config.toml stay consistent.
+        match state.hooks.set_startup_enabled(prev_enabled) {
+            Ok(()) => {
+                return write_json(
+                    stream,
+                    500,
+                    &json!({
+                        "error": format!(
+                            "Failed to save startup preference ({save_err}); Windows startup entry was restored."
+                        )
+                    }),
+                )
+                .await;
+            }
+            Err(rb_err) => {
+                return write_json(
+                    stream,
+                    500,
+                    &json!({
+                        "error": format!(
+                            "Windows startup entry was changed, but saving config failed ({save_err}) and rollback failed ({rb_err})."
+                        )
+                    }),
+                )
+                .await;
+            }
+        }
+    }
+    state.pending_disk_revocations.lock().clear();
     state.engine.update_config(cfg);
     write_json(stream, 200, &json!({"ok": true, "enabled": body.enabled})).await
 }
 
-async fn handle_sse(stream: &mut TcpStream, state: &ControlState) -> Result<()> {
+async fn handle_sse(
+    stream: &mut TcpStream,
+    state: &ControlState,
+    principal: &AuthPrincipal,
+) -> Result<()> {
+    if !is_principal_authorized(principal, state) {
+        return write_json(stream, 401, &json!({"error": "Device access revoked"})).await;
+    }
     let header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\nX-Content-Type-Options: nosniff\r\n\r\n";
     stream.write_all(header.as_bytes()).await?;
     let mut last_payload = String::new();
     let mut ticker = tokio::time::interval(Duration::from_millis(450));
     loop {
-        ticker.tick().await;
-        let hud = state.engine.current_hud_state();
-        let cfg = state.engine.config_snapshot();
-        let payload = json!({
-            "phase": hud.phase,
-            "headline": hud.headline,
-            "mode": cfg.general.mode,
-            "busy": state.engine.is_busy(),
-            "mic_muted": hud.mic_muted,
-            "step": hud.step,
-            "max_steps": hud.max_steps,
-            "history_len": state.history.lock().len(),
-        })
-        .to_string();
-        if payload != last_payload {
-            let msg = format!("data: {payload}\n\n");
-            if stream.write_all(msg.as_bytes()).await.is_err() {
-                break;
+        tokio::select! {
+            _ = state.shutdown.notified() => break,
+            _ = state.revocation_notify.notified() => {
+                if !is_principal_authorized(principal, state) {
+                    break;
+                }
             }
-            last_payload = payload;
-        } else if stream.write_all(b": keepalive\n\n").await.is_err() {
-            break;
+            _ = ticker.tick() => {
+                if !is_principal_authorized(principal, state) {
+                    break;
+                }
+                let hud = state.engine.current_hud_state();
+                let cfg = state.engine.config_snapshot();
+                let payload = json!({
+                    "phase": hud.phase,
+                    "headline": hud.headline,
+                    "mode": cfg.general.mode,
+                    "busy": state.engine.is_busy(),
+                    "mic_muted": hud.mic_muted,
+                    "step": hud.step,
+                    "max_steps": hud.max_steps,
+                    "history_rev": state.history_revision(),
+                    "history_len": state.history.lock().len(),
+                })
+                .to_string();
+                if payload != last_payload {
+                    let msg = format!("data: {payload}\n\n");
+                    if stream.write_all(msg.as_bytes()).await.is_err() {
+                        break;
+                    }
+                    last_payload = payload;
+                } else if stream.write_all(b": keepalive\n\n").await.is_err() {
+                    break;
+                }
+            }
         }
     }
     Ok(())
@@ -1253,6 +1468,171 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r.status(), 401);
+
+        handle.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn local_admin_requires_loopback_and_sse_closes_on_revocation() {
+        let dir = std::env::temp_dir().join(format!("skysurf-sec-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.toml");
+
+        let cfg = Config::default();
+        cfg.save(&cfg_path).unwrap();
+
+        let backend = Arc::new(MockPlatformBackend::new());
+        let engine = Arc::new(AgentEngine::new(backend, cfg));
+        let state = Arc::new(ControlState::new(
+            engine,
+            cfg_path.clone(),
+            Arc::new(DummyHooks),
+        ));
+        let handle = start_control_server(state.clone(), false, 0).await.unwrap();
+        let addr = handle.state.bound_addr();
+        let base = format!("http://127.0.0.1:{}", addr.port());
+        let client = reqwest::Client::new();
+
+        // Non-loopback peer must NEVER authenticate as LocalAdmin even with the local token.
+        let fake_req = HttpRequest {
+            method: "GET".into(),
+            path: "/api/v1/config".into(),
+            query: String::new(),
+            headers: vec![(
+                "authorization".into(),
+                format!("Bearer {}", state.local_token),
+            )],
+            body: Vec::new(),
+        };
+        let remote_peer: SocketAddr = "192.168.1.50:55555".parse().unwrap();
+        assert!(authenticate(&fake_req, remote_peer, &state).is_none());
+        let local_peer: SocketAddr = "127.0.0.1:55555".parse().unwrap();
+        assert_eq!(
+            authenticate(&fake_req, local_peer, &state),
+            Some(AuthPrincipal::LocalAdmin)
+        );
+
+        // Pair a device, open an SSE stream, then revoke and verify the stream terminates promptly.
+        let pair: Value = client
+            .post(format!("{base}/api/v1/pair/start"))
+            .bearer_auth(&state.local_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let code = pair["code"].as_str().unwrap().to_string();
+        let ex: Value = client
+            .post(format!("{base}/api/v1/pair/exchange"))
+            .json(&json!({"code": code, "device_name": "Phone", "platform": "ios"}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let dev_id = ex["device_id"].as_str().unwrap().to_string();
+        let dev_token = ex["token"].as_str().unwrap().to_string();
+
+        // Open raw TCP SSE stream as the paired device
+        let mut sse_stream = TcpStream::connect(addr).await.unwrap();
+        let req_bytes =
+            format!("GET /api/v1/events?token={dev_token} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        sse_stream.write_all(req_bytes.as_bytes()).await.unwrap();
+        let mut head_buf = vec![0u8; 512];
+        let n = tokio::time::timeout(Duration::from_secs(2), sse_stream.read(&mut head_buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(String::from_utf8_lossy(&head_buf[..n]).contains("text/event-stream"));
+
+        // Revoke the device -> SSE stream must close immediately (EOF).
+        let rev = client
+            .delete(format!("{base}/api/v1/pair/devices/{dev_id}"))
+            .bearer_auth(&state.local_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rev.status(), 200);
+
+        let closed = tokio::time::timeout(Duration::from_secs(2), async {
+            let mut b = [0u8; 256];
+            loop {
+                match sse_stream.read(&mut b).await {
+                    Ok(0) => return true,
+                    Ok(_) => continue,
+                    Err(_) => return true,
+                }
+            }
+        })
+        .await
+        .unwrap_or(false);
+        assert!(closed, "SSE stream should close immediately on revocation");
+
+        // Per-command mode override must apply to that run without altering global desktop mode.
+        state.engine.set_mode(AgentMode::Guide);
+        let cmd_res = client
+            .post(format!("{base}/api/v1/commands"))
+            .bearer_auth(&state.local_token)
+            .json(&json!({"command": "open notepad", "mode": "drive"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(cmd_res.status(), 200);
+        assert_eq!(
+            state.engine.config_snapshot().general.mode,
+            AgentMode::Guide
+        );
+
+        // Stop endpoint reports cancellation_requested and in_flight explicitly.
+        let stop_res: Value = client
+            .post(format!("{base}/api/v1/stop"))
+            .bearer_auth(&state.local_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(stop_res["cancellation_requested"], true);
+        assert_eq!(stop_res["in_flight"], false);
+        assert_eq!(stop_res["stopped"], true);
+
+        // Turning off remote.enabled while running reports restart_required = true, and bind_lan = true is rejected.
+        let mut cfg_json: Value = client
+            .get(format!("{base}/api/v1/config"))
+            .bearer_auth(&state.local_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let mut bad_lan = cfg_json["config"].clone();
+        bad_lan["remote"]["bind_lan"] = json!(true);
+        let r_lan = client
+            .put(format!("{base}/api/v1/config"))
+            .bearer_auth(&state.local_token)
+            .json(&bad_lan)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_lan.status(), 400);
+
+        cfg_json["config"]["remote"]["enabled"] = json!(false);
+        let r_off: Value = client
+            .put(format!("{base}/api/v1/config"))
+            .bearer_auth(&state.local_token)
+            .json(&cfg_json["config"])
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(r_off["restart_required"], true);
 
         handle.shutdown();
         let _ = std::fs::remove_dir_all(&dir);

@@ -167,6 +167,7 @@ mod native {
         sample_rate: u32,
         pcm_tx: Sender<Vec<u8>>,
         level_tx: UnboundedSender<f32>,
+        ready_tx: mpsc::Sender<Result<()>>,
     ) -> Result<cpal::Stream> {
         let supported = device
             .default_input_config()
@@ -182,29 +183,55 @@ mod native {
             pcm_tx,
             level_tx,
         };
-        let err_fn = |e: cpal::StreamError| tracing::warn!("microphone stream error: {e}");
+        let ready_signaled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ready_on_data = ready_signaled.clone();
+        let ready_tx_data = ready_tx.clone();
+        let signal_ready = move || {
+            if !ready_on_data.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                let _ = ready_tx_data.send(Ok(()));
+            }
+        };
+        let ready_on_err = ready_signaled;
+        let err_fn = move |e: cpal::StreamError| {
+            tracing::warn!("microphone stream error: {e}");
+            if !ready_on_err.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                let _ = ready_tx.send(Err(anyhow!("microphone stream error: {e}")));
+            }
+        };
         let stream = match format {
             SampleFormat::F32 => device.build_input_stream(
                 &config,
-                move |d: &[f32], _: &_| chunker.push(d, |s| s),
+                move |d: &[f32], _: &_| {
+                    signal_ready();
+                    chunker.push(d, |s| s);
+                },
                 err_fn,
                 None,
             ),
             SampleFormat::I16 => device.build_input_stream(
                 &config,
-                move |d: &[i16], _: &_| chunker.push(d, |s| s as f32 / 32768.0),
+                move |d: &[i16], _: &_| {
+                    signal_ready();
+                    chunker.push(d, |s| s as f32 / 32768.0);
+                },
                 err_fn,
                 None,
             ),
             SampleFormat::U16 => device.build_input_stream(
                 &config,
-                move |d: &[u16], _: &_| chunker.push(d, |s| (s as f32 - 32768.0) / 32768.0),
+                move |d: &[u16], _: &_| {
+                    signal_ready();
+                    chunker.push(d, |s| (s as f32 - 32768.0) / 32768.0);
+                },
                 err_fn,
                 None,
             ),
             SampleFormat::I32 => device.build_input_stream(
                 &config,
-                move |d: &[i32], _: &_| chunker.push(d, |s| s as f32 / 2_147_483_648.0),
+                move |d: &[i32], _: &_| {
+                    signal_ready();
+                    chunker.push(d, |s| s as f32 / 2_147_483_648.0);
+                },
                 err_fn,
                 None,
             ),
@@ -220,7 +247,9 @@ mod native {
     }
 
     /// Starts WASAPI capture of the default input device on a dedicated thread
-    /// (`cpal::Stream` is not `Send`). Returns once the stream is playing or failed.
+    /// (`cpal::Stream` is not `Send`). Waits for the first input callback (or error) within the
+    /// startup deadline, and honors cancellation so a slow-opening device never starts playback
+    /// after timeout.
     pub fn start_capture(
         sample_rate: u32,
         pcm_tx: Sender<Vec<u8>>,
@@ -228,6 +257,8 @@ mod native {
     ) -> Result<MicCaptureGuard> {
         let (stop_tx, stop_rx) = mpsc::channel::<()>();
         let (ready_tx, ready_rx) = mpsc::channel::<Result<()>>();
+        let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancel_worker = cancelled.clone();
         let thread = std::thread::Builder::new()
             .name("skysurf-mic".into())
             .spawn(move || {
@@ -235,15 +266,19 @@ mod native {
                 let started = host
                     .default_input_device()
                     .ok_or_else(|| anyhow!("no microphone (default input device) found"))
-                    .and_then(|dev| build_stream(&dev, sample_rate, pcm_tx, level_tx))
+                    .and_then(|dev| {
+                        build_stream(&dev, sample_rate, pcm_tx, level_tx, ready_tx.clone())
+                    })
                     .and_then(|s| {
+                        if cancel_worker.load(std::sync::atomic::Ordering::Acquire) {
+                            return Err(anyhow!("microphone startup cancelled"));
+                        }
                         s.play().context("failed to start microphone stream")?;
                         Ok(s)
                     });
                 match started {
                     Ok(stream) => {
-                        let _ = ready_tx.send(Ok(()));
-                        // Park until the guard is dropped (sender dropped → Err).
+                        // Park until the guard is dropped (sender dropped -> Err).
                         let _ = stop_rx.recv();
                         drop(stream);
                         tracing::debug!("microphone stream stopped");
@@ -258,20 +293,23 @@ mod native {
             stop_tx: Some(stop_tx),
             thread: Some(thread),
         };
-        // WASAPI init normally takes < 200 ms; never hang the caller on a broken driver.
+        // Wait for first audio callback or immediate error within 5 seconds.
         match ready_rx.recv_timeout(std::time::Duration::from_secs(5)) {
             Ok(Ok(())) => Ok(guard),
             Ok(Err(e)) => {
+                cancelled.store(true, std::sync::atomic::Ordering::Release);
                 guard.stop_tx.take();
                 Err(e)
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                // Detach: the thread exits on its own once the stream starts or fails.
+                // Signal cancellation before detaching so a late open never calls play().
+                cancelled.store(true, std::sync::atomic::Ordering::Release);
                 guard.stop_tx.take();
                 guard.thread.take();
-                Err(anyhow!("timed out opening the microphone"))
+                Err(anyhow!("timed out starting microphone capture"))
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
+                cancelled.store(true, std::sync::atomic::Ordering::Release);
                 Err(anyhow!("microphone thread exited unexpectedly"))
             }
         }

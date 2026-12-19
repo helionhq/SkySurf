@@ -32,8 +32,12 @@ pub fn encode_bgra_to_frame(
     if src_w == 0 || src_h == 0 {
         bail!("empty capture ({src_w}x{src_h})");
     }
-    let stride = src_w as usize * 4;
-    let needed = stride * src_h as usize;
+    let stride = (src_w as usize)
+        .checked_mul(4)
+        .ok_or_else(|| anyhow::anyhow!("BGRA row stride overflow for {src_w}x{src_h}"))?;
+    let needed = stride
+        .checked_mul(src_h as usize)
+        .ok_or_else(|| anyhow::anyhow!("BGRA buffer length overflow for {src_w}x{src_h}"))?;
     if bgra.len() < needed {
         bail!(
             "BGRA buffer too small: {} bytes for {src_w}x{src_h} (need {needed})",
@@ -238,8 +242,9 @@ mod native {
     use crate::util::{hmonitor_from, hmonitor_to_isize};
     use anyhow::{anyhow, bail, Result};
     use skysurf_core::{MonitorInfo, Rect, ScreenFrame};
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::mpsc;
+    use std::collections::HashSet;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::{mpsc, Arc};
     use std::time::{Duration, Instant};
     use windows::core::Interface;
     use windows::Win32::Foundation::{BOOL, E_ACCESSDENIED, HMODULE, LPARAM, POINT, RECT};
@@ -287,6 +292,16 @@ mod native {
             } else {
                 r
             }
+        }
+    }
+
+    pub fn monitor_handle_for_rect(r: Rect) -> isize {
+        unsafe {
+            let pt = POINT {
+                x: r.x + r.width / 2,
+                y: r.y + r.height / 2,
+            };
+            hmonitor_to_isize(MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST))
         }
     }
 
@@ -660,7 +675,9 @@ mod native {
     /// not `Send`).
     struct CaptureEngine {
         dxgi: Option<DxgiDup>,
-        dxgi_disabled: bool,
+        force_gdi_env: bool,
+        unsupported_monitors: HashSet<isize>,
+        last_display_epoch: u64,
         dxgi_retry_after: Option<Instant>,
     }
 
@@ -668,19 +685,32 @@ mod native {
         fn new() -> Self {
             Self {
                 dxgi: None,
-                dxgi_disabled: std::env::var_os("SKYSURF_FORCE_GDI").is_some(),
+                force_gdi_env: std::env::var_os("SKYSURF_FORCE_GDI").is_some(),
+                unsupported_monitors: HashSet::new(),
+                last_display_epoch: 0,
                 dxgi_retry_after: None,
             }
         }
 
-        fn backoff(&mut self, err: &windows::core::Error, during: &str) {
+        fn sync_display_epoch(&mut self, epoch: u64) {
+            if epoch != self.last_display_epoch {
+                self.last_display_epoch = epoch;
+                self.unsupported_monitors.clear();
+                self.dxgi = None;
+            }
+        }
+
+        fn backoff(&mut self, hmon: isize, err: &windows::core::Error, during: &str) {
             let code = err.code();
             self.dxgi = None;
             if code == DXGI_ERROR_UNSUPPORTED {
-                tracing::warn!("DXGI duplication unsupported ({during}); using GDI permanently");
-                self.dxgi_disabled = true;
+                tracing::warn!(
+                    "DXGI duplication unsupported on monitor {hmon} ({during}); using GDI for this monitor until display mode changes"
+                );
+                self.unsupported_monitors.insert(hmon);
             } else if code == DXGI_ERROR_ACCESS_LOST || code == DXGI_ERROR_INVALID_CALL {
-                // Mode change / desktop switch: recreate on the next capture.
+                // Mode change / desktop switch: reconsider per-monitor rotation fallback too.
+                self.unsupported_monitors.clear();
                 tracing::debug!("DXGI access lost ({during}); will recreate duplication");
             } else {
                 let secs = if code == E_ACCESSDENIED {
@@ -698,7 +728,7 @@ mod native {
         }
 
         fn try_dxgi(&mut self, hmon: isize, bounds: Rect) -> Option<(Vec<u8>, u32, u32)> {
-            if self.dxgi_disabled {
+            if self.force_gdi_env || self.unsupported_monitors.contains(&hmon) {
                 return None;
             }
             if let Some(t) = self.dxgi_retry_after {
@@ -712,7 +742,7 @@ mod native {
                 match DxgiDup::create(hmon) {
                     Ok(d) => self.dxgi = Some(d),
                     Err(e) => {
-                        self.backoff(&e, "create");
+                        self.backoff(hmon, &e, "create");
                         return None;
                     }
                 }
@@ -730,7 +760,7 @@ mod native {
                     Some((buf, w, h))
                 }
                 Err(e) => {
-                    self.backoff(&e, "acquire");
+                    self.backoff(hmon, &e, "acquire");
                     None
                 }
             }
@@ -767,7 +797,6 @@ mod native {
         pub max_dim: u32,
         pub jpeg_quality: u8,
         pub region: Option<[f32; 4]>,
-        pub force_gdi: bool,
     }
 
     struct CaptureRequest {
@@ -779,14 +808,18 @@ mod native {
     /// releases the DXGI duplication + staging texture after 20 s without requests.
     pub struct CaptureWorker {
         tx: parking_lot::Mutex<Option<mpsc::Sender<CaptureRequest>>>,
-        own_ui_excluded: AtomicBool,
+        own_ui_excluded: Arc<AtomicBool>,
+        own_ui_visible: Arc<AtomicBool>,
+        display_epoch: Arc<AtomicU64>,
     }
 
     impl CaptureWorker {
-        pub fn new() -> Self {
+        pub fn new(own_ui_visible: Arc<AtomicBool>) -> Self {
             Self {
                 tx: parking_lot::Mutex::new(None),
-                own_ui_excluded: AtomicBool::new(true),
+                own_ui_excluded: Arc::new(AtomicBool::new(true)),
+                own_ui_visible,
+                display_epoch: Arc::new(AtomicU64::new(0)),
             }
         }
 
@@ -796,9 +829,12 @@ mod native {
                 return Ok(tx.clone());
             }
             let (tx, rx) = mpsc::channel::<CaptureRequest>();
+            let excluded = self.own_ui_excluded.clone();
+            let visible = self.own_ui_visible.clone();
+            let display_epoch = self.display_epoch.clone();
             std::thread::Builder::new()
                 .name("skysurf-capture".into())
-                .spawn(move || capture_thread(rx))
+                .spawn(move || capture_thread(rx, excluded, visible, display_epoch))
                 .map_err(|e| anyhow!("failed to spawn capture thread: {e}"))?;
             *guard = Some(tx.clone());
             Ok(tx)
@@ -822,16 +858,23 @@ mod native {
         /// Whether Skysurf's layered windows are truly excluded from DXGI capture
         /// (`WDA_EXCLUDEFROMCAPTURE`). When not, captures use GDI while our UI is visible
         /// (GDI without `CAPTUREBLT` never sees layered windows).
-        pub fn own_ui_excluded(&self) -> bool {
-            self.own_ui_excluded.load(Ordering::Relaxed)
+        pub fn set_own_ui_excluded(&self, excluded: bool) {
+            self.own_ui_excluded.store(excluded, Ordering::Release);
         }
 
-        pub fn set_own_ui_excluded(&self, excluded: bool) {
-            self.own_ui_excluded.store(excluded, Ordering::Relaxed);
+        /// Notifies the worker of a display mode / rotation change so per-monitor DXGI
+        /// fallback can be re-evaluated.
+        pub fn notify_display_change(&self) {
+            self.display_epoch.fetch_add(1, Ordering::Release);
         }
     }
 
-    fn capture_thread(rx: mpsc::Receiver<CaptureRequest>) {
+    fn capture_thread(
+        rx: mpsc::Receiver<CaptureRequest>,
+        own_ui_excluded: Arc<AtomicBool>,
+        own_ui_visible: Arc<AtomicBool>,
+        display_epoch: Arc<AtomicU64>,
+    ) {
         let mut engine = CaptureEngine::new();
         loop {
             let CaptureRequest { params: req, reply } =
@@ -843,9 +886,20 @@ mod native {
                     }
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 };
+            if reply.is_closed() {
+                continue;
+            }
+            engine.sync_display_epoch(display_epoch.load(Ordering::Acquire));
             let started = Instant::now();
-            let result = engine
-                .capture(req.hmon, req.monitor_bounds, req.force_gdi)
+            // Re-read visibility immediately before acquisition so a newly shown HUD
+            // switches to GDI when WDA_EXCLUDEFROMCAPTURE is unavailable.
+            let force_gdi =
+                !own_ui_excluded.load(Ordering::Acquire) && own_ui_visible.load(Ordering::Acquire);
+            let captured = engine.capture(req.hmon, req.monitor_bounds, force_gdi);
+            if reply.is_closed() {
+                continue;
+            }
+            let result = captured
                 .and_then(|(buf, w, h)| {
                     let ms = started.elapsed().as_millis() as u64;
                     encode_bgra_to_frame(

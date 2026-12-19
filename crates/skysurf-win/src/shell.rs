@@ -58,7 +58,7 @@ pub struct Ui {
     timer_interval: Cell<u32>,
     kb_hook: Cell<isize>,
     taskbar_created: u32,
-    monitor_cache: RefCell<Option<(Instant, MonitorInfo)>>,
+    monitor_cache: RefCell<Option<(isize, Instant, MonitorInfo)>>,
 }
 
 thread_local! {
@@ -70,16 +70,16 @@ pub fn current_ui() -> Option<Rc<Ui>> {
 }
 
 impl Ui {
-    /// Monitor that HUD/overlay attach to (cached for 1 s; invalidated on display changes).
+    /// Monitor that HUD/overlay attach to (cached by HMONITOR for 1 s; invalidated on display changes).
     fn monitor(&self) -> MonitorInfo {
-        if let Some((t, m)) = self.monitor_cache.borrow().as_ref() {
-            if t.elapsed().as_millis() < 1000 {
+        let (hmon, _) = self.shared.coord_monitor();
+        if let Some((cached_hmon, t, m)) = self.monitor_cache.borrow().as_ref() {
+            if *cached_hmon == hmon && t.elapsed().as_millis() < 1000 {
                 return m.clone();
             }
         }
-        let (hmon, _) = self.shared.coord_monitor();
         let info = crate::capture::monitor_info(hmon);
-        *self.monitor_cache.borrow_mut() = Some((Instant::now(), info.clone()));
+        *self.monitor_cache.borrow_mut() = Some((hmon, Instant::now(), info.clone()));
         info
     }
 
@@ -94,11 +94,13 @@ impl Ui {
         unsafe {
             if interval == 0 {
                 let _ = KillTimer(self.ctrl, TIMER_ID);
+                self.timer_interval.set(0);
+            } else if SetTimer(self.ctrl, TIMER_ID, interval, None) != 0 {
+                self.timer_interval.set(interval);
             } else {
-                SetTimer(self.ctrl, TIMER_ID, interval, None);
+                tracing::warn!("SetTimer({interval}ms) failed; retaining previous cadence");
             }
         }
-        self.timer_interval.set(interval);
     }
 
     fn set_keyboard_hook(&self, on: bool) {
@@ -130,8 +132,9 @@ impl Ui {
             self.hud.animate_hide(now_mono)
         };
         let hud_visible = self.hud.is_visible();
-        let want_text =
-            hud_requested && (hud_state.phase == HudPhase::TextInput || hud_state.text_focused);
+        let want_text = hud_requested
+            && hud_state.phase != HudPhase::Confirming
+            && (hud_state.phase == HudPhase::TextInput || hud_state.text_focused);
         self.hud.set_text_input(want_text);
         self.tray.set_state(&self.renderer, hud_state.tray_state());
         // Emergency double-Esc hook only while the agent UI is up (no global hook when idle).
@@ -215,6 +218,8 @@ unsafe extern "system" fn ctrl_wndproc(
         WM_TIMER if wparam.0 == TIMER_ID => ui.refresh(),
         WM_DISPLAYCHANGE | WM_SETTINGCHANGE | WM_DPICHANGED => {
             ui.shared.active_monitor.lock().take();
+            ui.shared.active_capture_bounds.lock().take();
+            ui.shared.capture.notify_display_change();
             ui.invalidate_monitor();
             ui.refresh();
             return DefWindowProcW(hwnd, msg, wparam, lparam);
@@ -280,19 +285,45 @@ pub fn run(shared: Arc<Shared>) -> Result<()> {
         register_class(hinst, OVERLAY_CLASS, Some(overlay::overlay_wndproc));
         settings_dlg::register_class(hinst);
 
-        let ctrl = create_popup(hinst, CTRL_CLASS, w!("Skysurf"), WS_EX_TOOLWINDOW)?;
-        let hud_hwnd = create_popup(
+        // Cleanup guard so partially-created popup windows are destroyed if a later
+        // startup creation fails before the shell takes ownership.
+        struct PopupGuard(Option<HWND>);
+        impl PopupGuard {
+            fn disarm(&mut self) -> HWND {
+                self.0.take().unwrap_or_default()
+            }
+        }
+        impl Drop for PopupGuard {
+            fn drop(&mut self) {
+                if let Some(h) = self.0.take() {
+                    unsafe {
+                        let _ = DestroyWindow(h);
+                    }
+                }
+            }
+        }
+
+        let mut ctrl_guard = PopupGuard(Some(create_popup(
+            hinst,
+            CTRL_CLASS,
+            w!("Skysurf"),
+            WS_EX_TOOLWINDOW,
+        )?));
+        let mut hud_guard = PopupGuard(Some(create_popup(
             hinst,
             HUD_CLASS,
             w!("Skysurf HUD"),
             WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-        )?;
-        let ov_hwnd = create_popup(
+        )?));
+        let mut ov_guard = PopupGuard(Some(create_popup(
             hinst,
             OVERLAY_CLASS,
             w!("Skysurf Overlay"),
             WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-        )?;
+        )?));
+        let ctrl = ctrl_guard.disarm();
+        let hud_hwnd = hud_guard.disarm();
+        let ov_hwnd = ov_guard.disarm();
         // HUD may fall back to WDA_MONITOR (a black pill in captures). The full-screen overlay
         // must not: WDA_MONITOR would black out entire screenshots. Without true exclusion the
         // capture path switches to GDI (which never sees layered windows) while our UI shows.

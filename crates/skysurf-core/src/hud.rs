@@ -45,6 +45,10 @@ pub struct ToolCallBadge {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ConfirmPrompt {
     pub id: String,
+    /// Monotonic numeric identity carried by HUD click hit-regions so a late click
+    /// can never approve or deny a replacement confirmation prompt.
+    #[serde(default)]
+    pub prompt_id: u64,
     pub summary: String,
     pub reason: String,
     pub risk: RiskLevel,
@@ -192,8 +196,10 @@ pub struct OverlayState {
 pub enum HudHitAction {
     Stop,
     PauseOrResume,
-    AllowConfirm,
-    DenyConfirm,
+    /// Carries the exact `ConfirmPrompt::prompt_id` shown when the user clicked Allow.
+    AllowConfirm(u64),
+    /// Carries the exact `ConfirmPrompt::prompt_id` shown when the user clicked Cancel.
+    DenyConfirm(u64),
     CycleMode,
     /// Click the composer text area to focus typing immediately.
     OpenTextInput,

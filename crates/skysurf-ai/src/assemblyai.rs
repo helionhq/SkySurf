@@ -21,7 +21,9 @@ use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 
 const PROVIDER: &str = "AssemblyAI";
-/// How long to wait for the server's `Termination` after sending `Terminate`.
+/// Maximum time allowed for the WebSocket TCP/TLS/upgrade handshake.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long to wait for `Terminate` send, acknowledgement, and close before forcing teardown.
 const TERMINATE_GRACE: Duration = Duration::from_secs(5);
 /// Buffered events before backpressure applies to the socket reader.
 const EVENT_CHANNEL_CAPACITY: usize = 128;
@@ -93,10 +95,22 @@ pub fn parse_assemblyai_message(raw: &str) -> Option<VoiceEvent> {
                 .get("end_of_turn")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            let text = non_empty_str(&v, "utterance")
-                .or_else(|| non_empty_str(&v, "transcript"))
-                .unwrap_or_default()
-                .to_string();
+            let text = match (
+                non_empty_str(&v, "utterance"),
+                non_empty_str(&v, "transcript"),
+            ) {
+                (Some(u), Some(t)) => {
+                    // Prevent truncation if `utterance` holds only a trailing sub-phrase of `transcript`.
+                    if t.split_whitespace().count() > u.split_whitespace().count() {
+                        t.to_string()
+                    } else {
+                        u.to_string()
+                    }
+                }
+                (Some(u), None) => u.to_string(),
+                (None, Some(t)) => t.to_string(),
+                (None, None) => String::new(),
+            };
             if end_of_turn {
                 let word_conf: Vec<f64> = v
                     .get("words")
@@ -145,6 +159,40 @@ enum Control {
 }
 
 /// Control handle for a live session. Dropping it terminates the session.
+/// Cloneable control channel for sending mid-stream updates without holding session ownership.
+#[derive(Debug, Clone)]
+pub struct VoiceControlHandle {
+    control_tx: mpsc::Sender<Control>,
+}
+
+impl VoiceControlHandle {
+    /// Forces the server to end the current turn immediately (`ForceEndpoint`).
+    pub async fn force_endpoint(&self) -> Result<(), AiError> {
+        self.control_tx
+            .send(Control::ForceEndpoint)
+            .await
+            .map_err(|_| AiError::Cancelled)
+    }
+
+    /// Updates custom vocabulary / keyterms mid-stream via AssemblyAI v3 `UpdateConfiguration`.
+    pub async fn update_keyterms(&self, terms: Vec<String>) -> Result<(), AiError> {
+        let sanitized = skysurf_core::sanitize_keyterms(&terms);
+        self.control_tx
+            .send(Control::UpdateKeyterms(sanitized))
+            .await
+            .map_err(|_| AiError::Cancelled)
+    }
+
+    /// Gracefully ends the session (`Terminate`) so idle time is never billed.
+    pub async fn terminate(&self) -> Result<(), AiError> {
+        self.control_tx
+            .send(Control::Terminate)
+            .await
+            .map_err(|_| AiError::Cancelled)
+    }
+}
+
+/// Handle to a running AssemblyAI Streaming v3 session.
 #[derive(Debug)]
 pub struct VoiceSessionHandle {
     control_tx: mpsc::Sender<Control>,
@@ -162,6 +210,14 @@ impl std::fmt::Debug for Control {
 }
 
 impl VoiceSessionHandle {
+    /// Returns a cloneable control handle that can enqueue commands without holding
+    /// the owning session lock.
+    pub fn control_handle(&self) -> VoiceControlHandle {
+        VoiceControlHandle {
+            control_tx: self.control_tx.clone(),
+        }
+    }
+
     /// Forces the server to end the current turn immediately (`ForceEndpoint`).
     pub async fn force_endpoint(&self) -> Result<(), AiError> {
         self.control_tx
@@ -187,6 +243,11 @@ impl VoiceSessionHandle {
             .map_err(|_| AiError::Cancelled)
     }
 
+    /// Immediately aborts the underlying WebSocket transport task if graceful termination stalls.
+    pub fn abort(&self) {
+        self.task.abort();
+    }
+
     /// True once the session task has exited.
     pub fn is_finished(&self) -> bool {
         self.task.is_finished()
@@ -196,6 +257,25 @@ impl VoiceSessionHandle {
     pub async fn join(self) {
         let VoiceSessionHandle { control_tx, task } = self;
         let _ = task.await;
+        drop(control_tx);
+    }
+
+    /// Gracefully terminates the session within `timeout`, aborting the transport task if it stalls.
+    pub async fn shutdown(self, timeout: Duration) {
+        let VoiceSessionHandle {
+            control_tx,
+            mut task,
+        } = self;
+        let sent = tokio::time::timeout(timeout, control_tx.send(Control::Terminate))
+            .await
+            .is_ok_and(|r| r.is_ok());
+        if sent {
+            if tokio::time::timeout(timeout, &mut task).await.is_err() {
+                task.abort();
+            }
+        } else {
+            task.abort();
+        }
         drop(control_tx);
     }
 }
@@ -244,6 +324,39 @@ impl AssemblyAiClient {
         &self.url
     }
 
+    /// Attempts a bounded WebSocket handshake and immediate `Terminate` without opening
+    /// a microphone, verifying that AssemblyAI accepts the configured API key.
+    pub async fn verify_connection(&self) -> Result<String, AiError> {
+        let started = std::time::Instant::now();
+        let mut request = self
+            .url
+            .as_str()
+            .into_client_request()
+            .map_err(|e| AiError::WebSocket(format!("invalid voice URL: {e}")))?;
+        let auth = HeaderValue::from_str(&self.api_key)
+            .map_err(|_| AiError::WebSocket("API key contains invalid header characters".into()))?;
+        request.headers_mut().insert("Authorization", auth);
+
+        let (mut ws, _resp) = tokio::time::timeout(
+            Duration::from_secs(6),
+            tokio_tungstenite::connect_async(request),
+        )
+        .await
+        .map_err(|_| AiError::Network("AssemblyAI handshake timeout".into()))?
+        .map_err(map_handshake_error)?;
+
+        let _ = tokio::time::timeout(
+            Duration::from_secs(2),
+            ws.send(Message::Text(r#"{"type":"Terminate"}"#.into())),
+        )
+        .await;
+        let _ = tokio::time::timeout(Duration::from_secs(1), ws.close(None)).await;
+        Ok(format!(
+            "AssemblyAI Streaming v3 authenticated ({} ms)",
+            started.elapsed().as_millis()
+        ))
+    }
+
     /// Opens a streaming session. Audio chunks received on `audio_rx` are sent
     /// as binary frames; dropping the audio sender (or the handle) ends the
     /// session gracefully with `Terminate`.
@@ -261,9 +374,11 @@ impl AssemblyAiClient {
             .map_err(|_| AiError::WebSocket("API key contains invalid header characters".into()))?;
         request.headers_mut().insert("Authorization", auth);
 
-        let (ws, _resp) = tokio_tungstenite::connect_async(request)
-            .await
-            .map_err(map_handshake_error)?;
+        let (ws, _resp) =
+            tokio::time::timeout(CONNECT_TIMEOUT, tokio_tungstenite::connect_async(request))
+                .await
+                .map_err(|_| AiError::Network("AssemblyAI connect timeout".into()))?
+                .map_err(map_handshake_error)?;
 
         let (event_tx, event_rx) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
         let (control_tx, control_rx) = mpsc::channel(8);
@@ -294,6 +409,23 @@ fn map_handshake_error(err: WsError) -> AiError {
     }
 }
 
+async fn send_event_bounded(
+    event_tx: &mpsc::Sender<VoiceEvent>,
+    ev: VoiceEvent,
+    deadline: Option<tokio::time::Instant>,
+) -> bool {
+    match deadline {
+        Some(dl) => matches!(
+            tokio::time::timeout_at(dl, event_tx.send(ev)).await,
+            Ok(Ok(()))
+        ),
+        None => matches!(
+            tokio::time::timeout(Duration::from_secs(2), event_tx.send(ev)).await,
+            Ok(Ok(()))
+        ),
+    }
+}
+
 async fn run_session<S>(
     mut ws: tokio_tungstenite::WebSocketStream<S>,
     mut audio_rx: mpsc::Receiver<Vec<u8>>,
@@ -309,17 +441,35 @@ async fn run_session<S>(
             "keyterms_prompt": initial_keyterms,
         })
         .to_string();
-        if let Err(e) = ws.send(Message::Text(payload)).await {
-            let _ = event_tx
-                .send(VoiceEvent::Error {
-                    message: format!("failed to send keyterms_prompt: {e}"),
-                })
+        let send_res = tokio::time::timeout(TERMINATE_GRACE, ws.send(Message::Text(payload))).await;
+        match send_res {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                let _ = send_event_bounded(
+                    &event_tx,
+                    VoiceEvent::Error {
+                        message: format!("failed to send keyterms_prompt: {e}"),
+                    },
+                    None,
+                )
                 .await;
-            return;
+                return;
+            }
+            Err(_) => {
+                let _ = send_event_bounded(
+                    &event_tx,
+                    VoiceEvent::Error {
+                        message: "timed out sending keyterms_prompt".to_string(),
+                    },
+                    None,
+                )
+                .await;
+                return;
+            }
         }
     }
 
-    let mut terminating = false;
+    let mut terminate_deadline: Option<tokio::time::Instant> = None;
     let mut audio_open = true;
     let mut control_open = true;
     let mut terminated_emitted = false;
@@ -328,62 +478,54 @@ async fn run_session<S>(
 
     macro_rules! begin_terminate {
         () => {
-            if !terminating {
-                terminating = true;
-                grace
-                    .as_mut()
-                    .reset(tokio::time::Instant::now() + TERMINATE_GRACE);
-                if let Err(e) = ws.send(Message::Text(r#"{"type":"Terminate"}"#.into())).await {
-                    tracing::debug!(error = %e, "failed to send Terminate");
-                    break;
+            if terminate_deadline.is_none() {
+                let dl = tokio::time::Instant::now() + TERMINATE_GRACE;
+                terminate_deadline = Some(dl);
+                grace.as_mut().reset(dl);
+                match tokio::time::timeout_at(
+                    dl,
+                    ws.send(Message::Text(r#"{"type":"Terminate"}"#.into())),
+                )
+                .await
+                {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => {
+                        tracing::debug!(error = %e, "failed to send Terminate");
+                        break;
+                    }
+                    Err(_) => {
+                        tracing::debug!("timed out sending Terminate; dropping socket");
+                        break;
+                    }
                 }
             }
         };
     }
 
     loop {
+        let terminating = terminate_deadline.is_some();
         tokio::select! {
             biased;
 
-            incoming = ws.next() => match incoming {
-                Some(Ok(Message::Text(text))) => {
-                    if let Some(ev) = parse_assemblyai_message(&text) {
-                        let is_term = ev == VoiceEvent::Terminated;
-                        terminated_emitted |= is_term;
-                        if event_tx.send(ev).await.is_err() {
-                            // Nobody is listening any more.
-                            begin_terminate!();
-                        }
-                        if is_term {
-                            break;
-                        }
-                    }
-                }
-                Some(Ok(Message::Close(frame))) => {
-                    if let Some(f) = frame {
-                        if f.code != CloseCode::Normal && !terminating {
-                            let _ = event_tx
-                                .send(VoiceEvent::Error {
-                                    message: format!("connection closed ({}): {}", u16::from(f.code), f.reason),
-                                })
-                                .await;
-                        }
-                    }
-                    break;
-                }
-                Some(Ok(_)) => {} // ping/pong/binary: ignored (pongs are automatic)
-                Some(Err(e)) => {
-                    let _ = event_tx.send(VoiceEvent::Error { message: e.to_string() }).await;
-                    break;
-                }
-                None => break,
-            },
+            _ = &mut grace, if terminating => {
+                tracing::debug!("AssemblyAI did not confirm termination in time; closing");
+                break;
+            }
 
             ctrl = control_rx.recv(), if control_open => match ctrl {
                 Some(Control::ForceEndpoint) => {
                     if !terminating {
-                        if let Err(e) = ws.send(Message::Text(r#"{"type":"ForceEndpoint"}"#.into())).await {
-                            let _ = event_tx.send(VoiceEvent::Error { message: e.to_string() }).await;
+                        let res = tokio::time::timeout(
+                            TERMINATE_GRACE,
+                            ws.send(Message::Text(r#"{"type":"ForceEndpoint"}"#.into())),
+                        )
+                        .await;
+                        if !matches!(res, Ok(Ok(()))) {
+                            let msg = match res {
+                                Ok(Err(e)) => e.to_string(),
+                                _ => "timed out sending ForceEndpoint".to_string(),
+                            };
+                            let _ = send_event_bounded(&event_tx, VoiceEvent::Error { message: msg }, terminate_deadline).await;
                             break;
                         }
                     }
@@ -395,8 +537,17 @@ async fn run_session<S>(
                             "keyterms_prompt": terms,
                         })
                         .to_string();
-                        if let Err(e) = ws.send(Message::Text(payload)).await {
-                            let _ = event_tx.send(VoiceEvent::Error { message: e.to_string() }).await;
+                        let res = tokio::time::timeout(
+                            TERMINATE_GRACE,
+                            ws.send(Message::Text(payload)),
+                        )
+                        .await;
+                        if !matches!(res, Ok(Ok(()))) {
+                            let msg = match res {
+                                Ok(Err(e)) => e.to_string(),
+                                _ => "timed out sending UpdateConfiguration".to_string(),
+                            };
+                            let _ = send_event_bounded(&event_tx, VoiceEvent::Error { message: msg }, terminate_deadline).await;
                             break;
                         }
                     }
@@ -408,14 +559,116 @@ async fn run_session<S>(
                 }
             },
 
+            incoming = ws.next() => match incoming {
+                Some(Ok(Message::Text(text))) => {
+                    if let Some(ev) = parse_assemblyai_message(&text) {
+                        let is_term = ev == VoiceEvent::Terminated;
+                        terminated_emitted |= is_term;
+                        if !send_event_bounded(&event_tx, ev, terminate_deadline).await {
+                            // Receiver dropped or stalled past shutdown deadline.
+                            if terminate_deadline.is_some() {
+                                break;
+                            }
+                            begin_terminate!();
+                        }
+                        if is_term {
+                            break;
+                        }
+                    }
+                }
+                Some(Ok(Message::Close(frame))) => {
+                    if let Some(f) = frame {
+                        if f.code != CloseCode::Normal && !terminating {
+                            let _ = send_event_bounded(
+                                &event_tx,
+                                VoiceEvent::Error {
+                                    message: format!("connection closed ({}): {}", u16::from(f.code), f.reason),
+                                },
+                                terminate_deadline,
+                            )
+                            .await;
+                        }
+                    }
+                    break;
+                }
+                Some(Ok(_)) => {}
+                Some(Err(e)) => {
+                    let _ = send_event_bounded(
+                        &event_tx,
+                        VoiceEvent::Error { message: e.to_string() },
+                        terminate_deadline,
+                    )
+                    .await;
+                    break;
+                }
+                None => break,
+            },
+
             chunk = audio_rx.recv(), if audio_open && !terminating => match chunk {
                 Some(pcm) => {
                     if pcm.is_empty() {
                         continue;
                     }
-                    if let Err(e) = ws.send(Message::Binary(pcm)).await {
-                        let _ = event_tx.send(VoiceEvent::Error { message: e.to_string() }).await;
+                    // Allow Terminate control messages to interrupt a stalled audio write.
+                    let mut should_terminate = false;
+                    let mut deferred_ctrl: Option<Control> = None;
+                    let mut write_err: Option<String> = None;
+                    {
+                        let send_fut = ws.send(Message::Binary(pcm));
+                        tokio::pin!(send_fut);
+                        tokio::select! {
+                            biased;
+                            ctrl = control_rx.recv(), if control_open => match ctrl {
+                                Some(Control::Terminate) => {
+                                    should_terminate = true;
+                                }
+                                None => {
+                                    control_open = false;
+                                    should_terminate = true;
+                                }
+                                Some(other) => {
+                                    deferred_ctrl = Some(other);
+                                    match tokio::time::timeout(TERMINATE_GRACE, &mut send_fut).await {
+                                        Ok(Ok(())) => {}
+                                        Ok(Err(e)) => write_err = Some(e.to_string()),
+                                        Err(_) => write_err = Some("audio write timeout".to_string()),
+                                    }
+                                }
+                            },
+                            res = &mut send_fut => {
+                                if let Err(e) = res {
+                                    write_err = Some(e.to_string());
+                                }
+                            }
+                        }
+                    }
+                    if let Some(msg) = write_err {
+                        let _ = send_event_bounded(&event_tx, VoiceEvent::Error { message: msg }, terminate_deadline).await;
                         break;
+                    }
+                    if should_terminate {
+                        begin_terminate!();
+                    } else if let Some(ctrl) = deferred_ctrl {
+                        match ctrl {
+                            Control::ForceEndpoint => {
+                                if let Err(e) = ws.send(Message::Text(r#"{"type":"ForceEndpoint"}"#.into())).await {
+                                    let _ = send_event_bounded(&event_tx, VoiceEvent::Error { message: e.to_string() }, terminate_deadline).await;
+                                    break;
+                                }
+                            }
+                            Control::UpdateKeyterms(terms) => {
+                                let payload = serde_json::json!({
+                                    "type": "UpdateConfiguration",
+                                    "keyterms_prompt": terms,
+                                })
+                                .to_string();
+                                if let Err(e) = ws.send(Message::Text(payload)).await {
+                                    let _ = send_event_bounded(&event_tx, VoiceEvent::Error { message: e.to_string() }, terminate_deadline).await;
+                                    break;
+                                }
+                            }
+                            Control::Terminate => begin_terminate!(),
+                        }
                     }
                 }
                 None => {
@@ -423,17 +676,14 @@ async fn run_session<S>(
                     begin_terminate!();
                 }
             },
-
-            _ = &mut grace, if terminating => {
-                tracing::debug!("AssemblyAI did not confirm termination in time; closing");
-                break;
-            }
         }
     }
 
-    let _ = ws.close(None).await;
+    let close_dl =
+        terminate_deadline.unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(2));
+    let _ = tokio::time::timeout_at(close_dl, ws.close(None)).await;
     if !terminated_emitted {
-        let _ = event_tx.send(VoiceEvent::Terminated).await;
+        let _ = event_tx.try_send(VoiceEvent::Terminated);
     }
 }
 

@@ -21,13 +21,26 @@ impl std::fmt::Debug for RenderedSurface {
 }
 
 impl RenderedSurface {
-    /// Fully transparent surface. Zero-sized dimensions are allowed (empty buffer).
-    pub fn empty(width: u32, height: u32) -> Self {
-        Self {
+    /// Fully transparent surface. Returns `None` if `width * height * 4` overflows `usize`.
+    pub fn try_empty(width: u32, height: u32) -> Option<Self> {
+        let bytes = (width as usize)
+            .checked_mul(height as usize)?
+            .checked_mul(4)?;
+        Some(Self {
             width,
             height,
-            bgra: vec![0u8; width as usize * height as usize * 4],
-        }
+            bgra: vec![0u8; bytes],
+        })
+    }
+
+    /// Fully transparent surface. Zero-sized dimensions are allowed (empty buffer).
+    /// Returns a 0×0 empty surface if the requested dimensions overflow a BGRA byte count.
+    pub fn empty(width: u32, height: u32) -> Self {
+        Self::try_empty(width, height).unwrap_or_else(|| Self {
+            width: 0,
+            height: 0,
+            bgra: Vec::new(),
+        })
     }
 
     /// Wraps a pixmap rendered in BGRA memory order (all Skysurf drawing swaps R/B at color

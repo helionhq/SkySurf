@@ -30,8 +30,8 @@ pub const TEXT_INPUT_PLACEHOLDER: &str = "Ask Skysurf...";
 
 /// Standard capsule width (logical px).
 const HUD_WIDTH: f32 = 460.0;
-/// Maximum width, only reached when `Confirming` needs room for `Cancel` + `Allow`.
-const HUD_MAX_WIDTH: f32 = 540.0;
+/// Maximum width, only reached when `Confirming` needs room for `Cancel` + `Allow` and command targets.
+const HUD_MAX_WIDTH: f32 = 680.0;
 const PAD_L: f32 = 18.0;
 const PAD_R: f32 = 8.0;
 const BTN: f32 = 30.0;
@@ -60,6 +60,13 @@ fn non_empty(s: &str) -> Option<&str> {
     (!t.is_empty()).then_some(t)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EllipsizeMode {
+    End,
+    Start,
+    Middle,
+}
+
 /// What the composer field shows.
 enum Field {
     /// User-typed text + caret at the end.
@@ -68,11 +75,11 @@ enum Field {
     Placeholder,
     /// Live status as shimmering placeholder text.
     Shimmer(String),
-    /// Crisp, non-animated single line. `keep_end` keeps the newest words of a live transcript.
+    /// Crisp, non-animated single line.
     Static {
         text: String,
         color: Rgba,
-        keep_end: bool,
+        mode: EllipsizeMode,
     },
 }
 
@@ -123,21 +130,26 @@ fn confirm_line(state: &HudState) -> String {
 }
 
 fn field_content(state: &HudState) -> Field {
+    let crisp = |text: String, alpha: f32, mode: EllipsizeMode| Field::Static {
+        text,
+        color: theme::WHITE.alpha(alpha),
+        mode,
+    };
+    // Pending safety confirmations ALWAYS take visual priority over composer focus or draft text
+    // so the user never sees a draft/placeholder while Allow/Cancel are active.
+    if state.phase == HudPhase::Confirming {
+        return crisp(confirm_line(state), 0.94, EllipsizeMode::Middle);
+    }
     if !state.text_input.is_empty() {
         return Field::Typed;
     }
     if state.text_focused || state.phase == HudPhase::TextInput {
         return Field::Placeholder;
     }
-    let crisp = |text: String, alpha: f32| Field::Static {
-        text,
-        color: theme::WHITE.alpha(alpha),
-        keep_end: false,
-    };
     match state.phase {
         HudPhase::Listening => {
             if state.mic_muted {
-                return crisp("Mic muted · click to type".into(), 0.45);
+                return crisp("Mic muted · click to type".into(), 0.45, EllipsizeMode::End);
             }
             match non_empty(&state.headline) {
                 None | Some("Listening...") | Some("Listening…") => {
@@ -146,7 +158,7 @@ fn field_content(state: &HudState) -> Field {
                 Some(transcript) => Field::Static {
                     text: transcript.to_string(),
                     color: theme::TEXT_PRIMARY,
-                    keep_end: true,
+                    mode: EllipsizeMode::Start,
                 },
             }
         }
@@ -159,15 +171,24 @@ fn field_content(state: &HudState) -> Field {
                 .unwrap_or("Thinking");
             Field::Shimmer(with_dots(status))
         }
-        HudPhase::Paused => crisp("Paused · click to type or resume".into(), 0.55),
-        HudPhase::Done => crisp(non_empty(&state.headline).unwrap_or("Done").into(), 0.85),
+        HudPhase::Paused => crisp(
+            "Paused · click to type or resume".into(),
+            0.55,
+            EllipsizeMode::End,
+        ),
+        HudPhase::Done => crisp(
+            non_empty(&state.headline).unwrap_or("Done").into(),
+            0.85,
+            EllipsizeMode::End,
+        ),
         HudPhase::Error => crisp(
             non_empty(&state.headline)
                 .unwrap_or("Something went wrong")
                 .into(),
             0.85,
+            EllipsizeMode::End,
         ),
-        HudPhase::Confirming => crisp(confirm_line(state), 0.92),
+        HudPhase::Confirming => crisp(confirm_line(state), 0.94, EllipsizeMode::Middle),
         HudPhase::TextInput | HudPhase::Hidden => Field::Placeholder,
     }
 }
@@ -355,15 +376,11 @@ impl<'a> Ctx<'a> {
                     fx1,
                 );
             }
-            Field::Static {
-                text,
-                color,
-                keep_end,
-            } => {
-                let fitted = if keep_end {
-                    self.text.ellipsize_start(kind, px, &text, field_w)
-                } else {
-                    self.text.ellipsize(kind, px, &text, field_w)
+            Field::Static { text, color, mode } => {
+                let fitted = match mode {
+                    EllipsizeMode::End => self.text.ellipsize(kind, px, &text, field_w),
+                    EllipsizeMode::Start => self.text.ellipsize_start(kind, px, &text, field_w),
+                    EllipsizeMode::Middle => self.text.ellipsize_middle(kind, px, &text, field_w),
                 };
                 self.text.draw_clipped(
                     &mut self.pm,
@@ -858,20 +875,21 @@ pub(crate) fn render_hud(
             c.stop_button(c.w - PAD_R - BTN, state.hovered == Some(HudHitAction::Stop));
         }
         Controls::Confirming => {
+            let prompt_id = state.confirm.as_ref().map(|c| c.prompt_id).unwrap_or(0);
             c.pill_button(
                 cx0,
                 "Cancel",
                 false,
-                state.hovered == Some(HudHitAction::DenyConfirm),
-                HudHitAction::DenyConfirm,
+                state.hovered == Some(HudHitAction::DenyConfirm(prompt_id)),
+                HudHitAction::DenyConfirm(prompt_id),
             );
             let allow_x = c.w - PAD_R - pill_width(text, s, "Allow");
             c.pill_button(
                 allow_x,
                 "Allow",
                 true,
-                state.hovered == Some(HudHitAction::AllowConfirm),
-                HudHitAction::AllowConfirm,
+                state.hovered == Some(HudHitAction::AllowConfirm(prompt_id)),
+                HudHitAction::AllowConfirm(prompt_id),
             );
         }
     }
@@ -889,7 +907,7 @@ pub(crate) fn render_hud(
 /// caret, or live listening pulse/equalizer). When false, the Windows host can stop the 60 FPS
 /// timer for 0.0% CPU while keeping the capsule crisp on screen.
 pub(crate) fn hud_is_animating(state: &HudState) -> bool {
-    if state.phase == HudPhase::Hidden {
+    if state.phase == HudPhase::Hidden || state.phase == HudPhase::Confirming {
         return false;
     }
     if !state.text_input.is_empty() || state.text_focused || state.phase == HudPhase::TextInput {

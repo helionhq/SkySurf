@@ -1,5 +1,6 @@
-//! Headless non-Windows fallback with the exact public API of the native backend.
+//! Headless non-Windows fallback supporting the common application interface of the native backend.
 //! All platform calls are delegated to `skysurf_core::MockPlatformBackend`.
+//! `mock()` and `emit_shell_event()` are headless-only test hooks.
 
 use crate::events::ShellEvent;
 use anyhow::{bail, Result};
@@ -19,6 +20,10 @@ use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 #[derive(Debug)]
 pub struct MicCaptureGuard {
     _private: (),
+}
+
+impl Drop for MicCaptureGuard {
+    fn drop(&mut self) {}
 }
 
 struct StubInner {
@@ -88,9 +93,8 @@ impl WinPlatformBackend {
         let _ = self.inner.events.send(ShellEvent::ConfigUpdated(config));
     }
 
-    pub fn open_app_window(&self, url: &str) -> Result<()> {
-        tracing::info!(%url, "app window open requested (non-Windows stub)");
-        Ok(())
+    pub fn open_app_window(&self, _url: &str) -> Result<()> {
+        bail!("opening the app window is only available on Windows")
     }
 
     pub fn start_mic_capture(
@@ -138,8 +142,14 @@ impl PlatformBackend for WinPlatformBackend {
     fn list_windows(&self) -> Vec<WindowInfo> {
         self.mock.list_windows()
     }
-    async fn capture_ui_elements(&self, capture_bounds: Rect) -> Vec<UiElement> {
-        self.mock.capture_ui_elements(capture_bounds).await
+    async fn capture_ui_elements(
+        &self,
+        capture_bounds: Rect,
+        expected_hwnd: Option<u64>,
+    ) -> Vec<UiElement> {
+        self.mock
+            .capture_ui_elements(capture_bounds, expected_hwnd)
+            .await
     }
     fn cursor_position(&self) -> (i32, i32) {
         self.mock.cursor_position()
@@ -180,7 +190,13 @@ impl PlatformBackend for WinPlatformBackend {
         crate::input::parse_key_chord(keys)?;
         self.mock.press_keys(keys).await
     }
-    async fn scroll(&self, nx: f32, ny: f32, delta_y: i32, delta_x: i32) -> Result<()> {
+    async fn scroll(
+        &self,
+        nx: Option<f32>,
+        ny: Option<f32>,
+        delta_y: i32,
+        delta_x: i32,
+    ) -> Result<()> {
         self.mock.scroll(nx, ny, delta_y, delta_x).await
     }
     async fn open_app(&self, name_or_path: &str, args: &[String]) -> Result<String> {

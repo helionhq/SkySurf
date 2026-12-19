@@ -426,14 +426,14 @@ impl FastCommandHint {
             FastCommandHint::Undo => keys("ctrl+z"),
             FastCommandHint::Redo => keys("ctrl+y"),
             FastCommandHint::ScrollUp => Some(AgentAction::Scroll {
-                x: 500.0,
-                y: 500.0,
+                x: None,
+                y: None,
                 delta_y: 5,
                 delta_x: 0,
             }),
             FastCommandHint::ScrollDown => Some(AgentAction::Scroll {
-                x: 500.0,
-                y: 500.0,
+                x: None,
+                y: None,
                 delta_y: -5,
                 delta_x: 0,
             }),
@@ -482,8 +482,9 @@ impl SubqClient {
         if cfg.api_key.trim().is_empty() {
             return Err(AiError::MissingApiKey(PROVIDER));
         }
-        let http = http::build_client(cfg.timeout_secs)?;
-        let endpoint = join_url(&cfg.base_url, "systemone");
+        let endpoint = join_url(&cfg.base_url, "systemone")?;
+        // Never follow redirects automatically so 307/308 cannot replay screenshots to another origin.
+        let http = http::build_client_no_redirects(cfg.timeout_secs)?;
         Ok(Self {
             cfg,
             http,
@@ -772,14 +773,26 @@ fn key_to_level(a: &Answer, key: &str) -> Option<usize> {
 }
 
 /// Interprets a `risk_severity` score answer. Prefers the probability argmax
-/// (resolved through `legend`), then a legend match on the score, then treats
-/// the score as a 0..1 fraction (or a 1-based level if > 1).
+/// (resolved through `legend`, breaking ties conservatively toward the highest risk level),
+/// then a legend match on the score, then treats the score as a 0-based level index.
 fn risk_level_from_answer(a: &Answer) -> (RiskLevel, String) {
-    if let Some((key, p)) = a.argmax() {
-        if let Some(i) = key_to_level(a, key) {
+    let max_prob = a
+        .probabilities
+        .values()
+        .copied()
+        .filter(|p| p.is_finite())
+        .fold(f64::NEG_INFINITY, f64::max);
+    if max_prob.is_finite() {
+        let tied_max_level = a
+            .probabilities
+            .iter()
+            .filter(|(_, p)| p.is_finite() && (**p - max_prob).abs() <= 1e-12)
+            .filter_map(|(key, _)| key_to_level(a, key))
+            .max();
+        if let Some(i) = tied_max_level {
             return (
                 level_index_to_risk(i),
-                format!("{} (p={:.2})", RISK_SEVERITY_LEVELS[i], p),
+                format!("{} (p={:.2})", RISK_SEVERITY_LEVELS[i], max_prob),
             );
         }
     }
@@ -938,6 +951,16 @@ mod tests {
         // Score resolved through legend.
         let a = mk(Some(1.0), &[], &[("1", "Safe reversible navigation")]);
         assert_eq!(risk_level_from_answer(&a).0, RiskLevel::Safe);
+        // Ties resolve conservatively toward the higher risk level regardless of HashMap order.
+        let tied = mk(
+            None,
+            &[
+                (RISK_SEVERITY_LEVELS[0], 0.5),
+                (RISK_SEVERITY_LEVELS[2], 0.5),
+            ],
+            &[],
+        );
+        assert_eq!(risk_level_from_answer(&tied).0, RiskLevel::High);
         // Nothing usable → conservative.
         assert_eq!(
             risk_level_from_answer(&Answer::default()).0,
@@ -1151,8 +1174,8 @@ mod tests {
             .assess_action_risk(
                 "scroll down",
                 &AgentAction::Scroll {
-                    x: 500.0,
-                    y: 500.0,
+                    x: None,
+                    y: None,
                     delta_y: -5,
                     delta_x: 0,
                 },

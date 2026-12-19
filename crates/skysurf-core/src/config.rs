@@ -1,6 +1,6 @@
 use crate::types::{AgentMode, BarPosition, HotkeySpec};
 use anyhow::{Context, Result};
-use directories::ProjectDirs;
+use directories::{BaseDirs, ProjectDirs};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -82,7 +82,6 @@ pub struct GeneralConfig {
 pub struct HotkeysConfig {
     pub voice_toggle: String,
     pub text_input: String,
-    pub push_to_talk: bool,
     pub emergency_double_esc_ms: u64,
 }
 
@@ -283,7 +282,6 @@ impl Default for HotkeysConfig {
         Self {
             voice_toggle: "Alt+Space".to_string(),
             text_input: "Ctrl+Alt+Space".to_string(),
-            push_to_talk: false,
             emergency_double_esc_ms: 400,
         }
     }
@@ -404,7 +402,7 @@ pub struct ConfigReport {
 impl Config {
     /// Returns the preferred configuration path:
     /// 1. Portable `skysurf.toml` next to the executable if present.
-    /// 2. `%APPDATA%\Skysurf\config.toml` (or XDG equivalent on Linux/macOS).
+    /// 2. `%APPDATA%\Skysurf\config.toml` on Windows (or `~/.config/skysurf/config.toml` on Linux/macOS).
     pub fn resolve_path() -> PathBuf {
         if let Ok(exe) = std::env::current_exe() {
             if let Some(dir) = exe.parent() {
@@ -414,6 +412,16 @@ impl Config {
                 }
             }
         }
+        if let Some(base) = BaseDirs::new() {
+            #[cfg(windows)]
+            {
+                return base.config_dir().join("Skysurf").join("config.toml");
+            }
+            #[cfg(not(windows))]
+            {
+                return base.config_dir().join("skysurf").join("config.toml");
+            }
+        }
         if let Some(proj) = ProjectDirs::from("ai", "Skysurf", "Skysurf") {
             return proj.config_dir().join("config.toml");
         }
@@ -421,10 +429,46 @@ impl Config {
     }
 
     pub fn logs_dir() -> PathBuf {
+        if let Some(base) = BaseDirs::new() {
+            #[cfg(windows)]
+            {
+                return base.data_local_dir().join("Skysurf").join("logs");
+            }
+            #[cfg(not(windows))]
+            {
+                return base.data_local_dir().join("skysurf").join("logs");
+            }
+        }
         if let Some(proj) = ProjectDirs::from("ai", "Skysurf", "Skysurf") {
             return proj.data_local_dir().join("logs");
         }
         PathBuf::from("logs")
+    }
+
+    /// Parses TOML config, distinguishing omitted `[providers]` registries (legacy configs)
+    /// from explicitly configured provider profiles, then resolves active profiles into
+    /// runtime `llm` and `decision` sections.
+    pub fn from_toml_str(raw: &str) -> Result<Self> {
+        let value: toml::Value = toml::from_str(raw)?;
+        let providers_table = value.get("providers").and_then(toml::Value::as_table);
+        let has_llm_profiles = providers_table
+            .and_then(|t| t.get("llm_providers"))
+            .is_some();
+        let has_decision_profiles = providers_table
+            .and_then(|t| t.get("decision_providers"))
+            .is_some();
+
+        let mut cfg: Config = value.try_into()?;
+        if !has_llm_profiles {
+            // Legacy TOML without `[providers].llm_providers`: seed from full legacy `[llm]` section.
+            cfg.providers.llm_providers.clear();
+        }
+        if !has_decision_profiles {
+            // Legacy TOML without `[providers].decision_providers`: seed from full legacy `[decision]` section.
+            cfg.providers.decision_providers.clear();
+        }
+        cfg.apply_active_providers();
+        Ok(cfg)
     }
 
     pub fn load_or_default(explicit_path: Option<&Path>) -> Result<(Self, PathBuf)> {
@@ -435,71 +479,89 @@ impl Config {
         let mut cfg = if path.exists() {
             let raw = std::fs::read_to_string(&path)
                 .with_context(|| format!("Failed reading config at {}", path.display()))?;
-            toml::from_str::<Config>(&raw)
+            Self::from_toml_str(&raw)
                 .with_context(|| format!("Invalid TOML in {}", path.display()))?
         } else {
             Config::default()
         };
 
-        cfg.ensure_provider_profiles();
         cfg.apply_env_overrides();
         Ok((cfg, path))
     }
 
-    /// Ensures the multi-provider registry stays synchronized with `llm` and `decision`,
-    /// preserving full backwards compatibility with legacy TOML configs.
+    /// Ensures the multi-provider registry has valid active selections without leaking
+    /// API keys across distinct provider profiles.
+    ///
+    /// Empty profile lists (for example from a legacy TOML file that omitted `[providers]`)
+    /// are seeded from the complete `self.llm` / `self.decision` sections. Non-empty
+    /// explicit profiles are never overwritten from top-level fields.
     pub fn ensure_provider_profiles(&mut self) {
         if self.providers.llm_providers.is_empty() {
+            let kind = infer_llm_kind(&self.llm.base_url);
+            let (id, name) = if kind == "vercel" {
+                (
+                    "vercel-token-pass".to_string(),
+                    "Vercel AI Gateway (Token Pass)".to_string(),
+                )
+            } else {
+                (format!("{kind}-legacy"), format!("Configured LLM ({kind})"))
+            };
             self.providers.llm_providers.push(LlmProviderProfile {
-                id: "vercel-token-pass".to_string(),
-                name: "Vercel AI Gateway (Token Pass)".to_string(),
-                kind: "vercel".to_string(),
+                id: id.clone(),
+                name,
+                kind: kind.to_string(),
                 base_url: self.llm.base_url.clone(),
                 api_key: self.llm.api_key.clone(),
                 model: self.llm.model.clone(),
                 vision_fallback_model: self.llm.vision_fallback_model.clone(),
                 reasoning_effort: self.llm.reasoning_effort.clone(),
             });
-            self.providers.active_llm_id = "vercel-token-pass".to_string();
-        } else {
-            // If legacy [llm] had edits while the default profile is still blank, inherit them.
-            if let Some(active) = self
-                .providers
-                .llm_providers
-                .iter_mut()
-                .find(|p| p.id == self.providers.active_llm_id)
-            {
-                if active.api_key.trim().is_empty() && !self.llm.api_key.trim().is_empty() {
-                    active.api_key = self.llm.api_key.clone();
-                }
-            } else if let Some(first) = self.providers.llm_providers.first() {
+            self.providers.active_llm_id = id;
+        } else if !self
+            .providers
+            .llm_providers
+            .iter()
+            .any(|p| p.id == self.providers.active_llm_id)
+        {
+            if let Some(first) = self.providers.llm_providers.first() {
                 self.providers.active_llm_id = first.id.clone();
             }
         }
 
         if self.providers.decision_providers.is_empty() {
+            let (id, name, kind) = if !self.decision.enabled {
+                (
+                    "local-only".to_string(),
+                    "Local Heuristics Only".to_string(),
+                    "local_only".to_string(),
+                )
+            } else {
+                (
+                    "subq-default".to_string(),
+                    "SubQ Snap 1.3".to_string(),
+                    "subq".to_string(),
+                )
+            };
             self.providers
                 .decision_providers
                 .push(DecisionProviderProfile {
-                    id: "subq-default".to_string(),
-                    name: "SubQ Snap 1.3".to_string(),
-                    kind: "subq".to_string(),
+                    id: id.clone(),
+                    name,
+                    kind,
                     base_url: self.decision.base_url.clone(),
                     api_key: self.decision.api_key.clone(),
                     model: self.decision.model.clone(),
                 });
-            self.providers.active_decision_id = "subq-default".to_string();
-        } else if let Some(active) = self
+            self.providers.active_decision_id = id;
+        } else if !self
             .providers
             .decision_providers
-            .iter_mut()
-            .find(|p| p.id == self.providers.active_decision_id)
+            .iter()
+            .any(|p| p.id == self.providers.active_decision_id)
         {
-            if active.api_key.trim().is_empty() && !self.decision.api_key.trim().is_empty() {
-                active.api_key = self.decision.api_key.clone();
+            if let Some(first) = self.providers.decision_providers.first() {
+                self.providers.active_decision_id = first.id.clone();
             }
-        } else if let Some(first) = self.providers.decision_providers.first() {
-            self.providers.active_decision_id = first.id.clone();
         }
 
         if self.remote.device_id.trim().is_empty() {
@@ -531,6 +593,7 @@ impl Config {
         {
             if p.kind == "local_only" {
                 self.decision.enabled = false;
+                self.decision.api_key.clear();
             } else {
                 self.decision.base_url = p.base_url.clone();
                 self.decision.api_key = p.api_key.clone();
@@ -597,8 +660,29 @@ impl Config {
             }
         }
         let body = toml::to_string_pretty(self).context("Failed serializing Skysurf config")?;
-        std::fs::write(path, body)
-            .with_context(|| format!("Failed writing config to {}", path.display()))?;
+        // Atomic write via sibling temporary file + rename so partial writes cannot corrupt TOML.
+        let file_name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("config.toml");
+        let tmp_path = path.with_file_name(format!(".{file_name}.{}.tmp", uuid::Uuid::new_v4()));
+        {
+            use std::io::Write;
+            let mut file = std::fs::File::create(&tmp_path).with_context(|| {
+                format!("Failed creating temp config file {}", tmp_path.display())
+            })?;
+            file.write_all(body.as_bytes()).with_context(|| {
+                format!("Failed writing temp config file {}", tmp_path.display())
+            })?;
+            file.sync_all().with_context(|| {
+                format!("Failed syncing temp config file {}", tmp_path.display())
+            })?;
+        }
+        if let Err(err) = std::fs::rename(&tmp_path, path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err)
+                .with_context(|| format!("Failed atomically replacing {}", path.display()));
+        }
         Ok(())
     }
 
@@ -666,6 +750,25 @@ impl Config {
     }
 }
 
+fn infer_llm_kind(base_url: &str) -> &'static str {
+    let lower = base_url.to_ascii_lowercase();
+    if lower.contains("ai-gateway.vercel.sh") {
+        "vercel"
+    } else if lower.contains("experientiallabs.ai") {
+        "experiential"
+    } else if lower.contains("api.openai.com") {
+        "openai"
+    } else if lower.contains("openrouter.ai") {
+        "openrouter"
+    } else if lower.contains("api.deepseek.com") {
+        "deepseek"
+    } else if lower.contains("127.0.0.1:11434") || lower.contains("localhost:11434") {
+        "ollama"
+    } else {
+        "custom"
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -718,5 +821,95 @@ mod tests {
         assert_eq!(terms[0], "Skysurf");
         assert_eq!(terms[1], "SubQ Snap");
         assert_eq!(terms[2].chars().count(), MAX_DICTIONARY_TERM_CHARS);
+    }
+
+    #[test]
+    fn legacy_toml_without_providers_preserves_all_custom_fields() {
+        let raw = r#"
+[llm]
+base_url = "https://custom.gateway.example/v1"
+api_key = "sk-legacy-123"
+model = "custom-vision-model"
+vision_fallback_model = "custom-vision-fallback"
+reasoning_effort = "high"
+
+[decision]
+enabled = true
+base_url = "https://decision.example/v1"
+api_key = "subq-legacy-456"
+model = "custom-snap"
+"#;
+        let mut cfg = Config::from_toml_str(raw).unwrap();
+        assert_eq!(cfg.providers.llm_providers.len(), 1);
+        let p = &cfg.providers.llm_providers[0];
+        assert_eq!(p.base_url, "https://custom.gateway.example/v1");
+        assert_eq!(p.api_key, "sk-legacy-123");
+        assert_eq!(p.model, "custom-vision-model");
+        assert_eq!(p.vision_fallback_model, "custom-vision-fallback");
+        assert_eq!(p.reasoning_effort, "high");
+
+        let d = &cfg.providers.decision_providers[0];
+        assert_eq!(d.base_url, "https://decision.example/v1");
+        assert_eq!(d.api_key, "subq-legacy-456");
+        assert_eq!(d.model, "custom-snap");
+
+        // Re-applying active providers must not clobber legacy settings.
+        cfg.apply_active_providers();
+        assert_eq!(cfg.llm.base_url, "https://custom.gateway.example/v1");
+        assert_eq!(cfg.llm.model, "custom-vision-model");
+        assert_eq!(cfg.decision.base_url, "https://decision.example/v1");
+    }
+
+    #[test]
+    fn switching_to_blank_profile_never_leaks_previous_provider_key() {
+        let mut cfg = Config::default();
+        cfg.providers.llm_providers[0].api_key = "sk-provider-a-secret".into();
+        cfg.providers.llm_providers.push(LlmProviderProfile {
+            id: "provider-b".into(),
+            name: "Provider B".into(),
+            kind: "openai".into(),
+            base_url: "https://api.openai.com/v1".into(),
+            api_key: String::new(),
+            model: "gpt-4o".into(),
+            vision_fallback_model: "gpt-4o".into(),
+            reasoning_effort: "none".into(),
+        });
+        cfg.apply_active_providers();
+        assert_eq!(cfg.llm.api_key, "sk-provider-a-secret");
+
+        // Switch to blank provider B while top-level cfg.llm still holds A's key.
+        cfg.providers.active_llm_id = "provider-b".into();
+        cfg.apply_active_providers();
+        let b = cfg
+            .providers
+            .llm_providers
+            .iter()
+            .find(|p| p.id == "provider-b")
+            .unwrap();
+        assert!(b.api_key.is_empty(), "provider B must stay blank");
+        assert!(
+            cfg.llm.api_key.is_empty(),
+            "runtime llm key must be empty when blank provider B is selected"
+        );
+    }
+
+    #[test]
+    fn profile_only_toml_applies_selected_profile_on_load() {
+        let raw = r#"
+[providers]
+active_llm_id = "custom-p"
+
+[[providers.llm_providers]]
+id = "custom-p"
+name = "Custom"
+kind = "openai"
+base_url = "https://api.openai.com/v1"
+api_key = "sk-profile-only"
+model = "gpt-4o-mini"
+"#;
+        let cfg = Config::from_toml_str(raw).unwrap();
+        assert_eq!(cfg.llm.base_url, "https://api.openai.com/v1");
+        assert_eq!(cfg.llm.api_key, "sk-profile-only");
+        assert_eq!(cfg.llm.model, "gpt-4o-mini");
     }
 }

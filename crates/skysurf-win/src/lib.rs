@@ -8,7 +8,8 @@
 //! * WASAPI microphone capture via `cpal`
 //!
 //! On non-Windows targets a headless stub (backed by `skysurf_core::MockPlatformBackend`)
-//! exposes the exact same public API so the rest of the workspace builds and tests on Linux.
+//! supports the common application interface so the rest of the workspace builds and tests on Linux.
+//! The `mock()` and `emit_shell_event()` helpers are headless-only test hooks.
 
 pub mod audio;
 pub mod capture;

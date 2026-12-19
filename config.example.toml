@@ -16,12 +16,10 @@ user_override_threshold_px = 45
 start_on_login = false
 
 [hotkeys]
-# Toggle voice listening (or push-to-talk when push_to_talk = true)
+# Toggle Skysurf bar and continuous voice session ON / OFF
 voice_toggle = "Alt+Space"
 # Open floating HUD bar directly in text command mode
 text_input = "Ctrl+Alt+Space"
-# Hold hotkey to talk, release to send (false = press once to start, press again or pause speech to send)
-push_to_talk = false
 # Double-tap Escape within this many milliseconds to immediately abort any active task
 emergency_double_esc_ms = 400
 
@@ -36,8 +34,8 @@ show_agent_cursor = true
 cursor_glide_ms = 170
 # Auto-hide the HUD bar this many ms after task completion
 done_toast_ms = 4200
-# Default duration in ms for on-screen annotations before auto-fading
-annotation_ttl_ms = 8000
+# Default duration in ms for on-screen annotations before auto-fading (0 = stay until cleared)
+annotation_ttl_ms = 15000
 
 [llm]
 # Vercel AI Gateway ($5 Token Pass) OpenAI-compatible endpoint
@@ -95,9 +93,9 @@ barge_in = true
 dictionary = []
 
 [remote]
-# Start the local/remote control server automatically on startup
+# Start the local control API server automatically on startup
 enabled = false
-# Bind to 0.0.0.0 so paired mobile apps or other devices on LAN can reach this PC (always Bearer-authenticated)
+# Reserved for future TLS-authenticated LAN companion access (loopback-only over plain HTTP)
 bind_lan = false
 port = 47821
 device_name = "My Windows Laptop"

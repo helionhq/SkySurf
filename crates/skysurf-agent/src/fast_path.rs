@@ -17,7 +17,8 @@ pub enum FastPathMatch {
 /// Attempts to parse an unmistakable, single-intent desktop command locally in <1ms.
 /// Carefully defers compound commands ("open chrome and search for ...") to Tier-1 / Tier-2.
 pub fn try_match_fast_path(raw_input: &str) -> Option<FastPathMatch> {
-    let cleaned = normalize_utterance(raw_input);
+    let raw_stripped = strip_polite_wrappers(raw_input);
+    let cleaned = normalize_command_words(&raw_stripped);
     if cleaned.is_empty() {
         return None;
     }
@@ -66,13 +67,13 @@ pub fn try_match_fast_path(raw_input: &str) -> Option<FastPathMatch> {
         return Some(m);
     }
 
-    // Instant web search ("google ...", "search google for ...", "search youtube for ...")
-    if let Some(m) = match_web_search(&cleaned) {
+    // Instant web search preserving original query casing ("google ...", "search youtube for ...")
+    if let Some(m) = match_web_search(&raw_stripped) {
         return Some(m);
     }
 
-    // Instant URL open ("open youtube.com", "go to https://github.com")
-    if let Some(m) = match_open_url(&cleaned) {
+    // Instant URL open preserving original URL case & query ("open https://example.com/Docs/Start")
+    if let Some(m) = match_open_url(&raw_stripped, &cleaned) {
         return Some(m);
     }
 
@@ -84,32 +85,55 @@ pub fn try_match_fast_path(raw_input: &str) -> Option<FastPathMatch> {
     None
 }
 
-fn normalize_utterance(raw: &str) -> String {
-    let mut s = raw
+/// Strips polite prefixes/suffixes case-insensitively while preserving the original
+/// casing and punctuation of any embedded URL or search payload.
+fn strip_polite_wrappers(raw: &str) -> String {
+    let mut s = raw.trim().to_string();
+    loop {
+        let lower = s.to_ascii_lowercase();
+        let mut changed = false;
+        for prefix in [
+            "hey skysurf ",
+            "skysurf ",
+            "please ",
+            "can you ",
+            "could you ",
+            "would you ",
+            "just ",
+        ] {
+            if lower.starts_with(prefix) {
+                s = s[prefix.len()..].trim_start().to_string();
+                changed = true;
+                break;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    loop {
+        let lower = s.to_ascii_lowercase();
+        let mut changed = false;
+        for suffix in [" please", " for me", " right now", " now"] {
+            if lower.ends_with(suffix) {
+                let keep = s.len() - suffix.len();
+                s = s[..keep].trim_end().to_string();
+                changed = true;
+                break;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    s
+}
+
+fn normalize_command_words(raw_stripped: &str) -> String {
+    let s = raw_stripped
         .trim()
         .trim_end_matches(['.', '!', '?'])
         .to_ascii_lowercase();
-
-    // Strip polite filler prefixes
-    for prefix in [
-        "hey skysurf ",
-        "skysurf ",
-        "please ",
-        "can you ",
-        "could you ",
-        "would you ",
-        "just ",
-    ] {
-        if let Some(rest) = s.strip_prefix(prefix) {
-            s = rest.trim().to_string();
-        }
-    }
-    for suffix in [" please", " for me", " right now", " now"] {
-        if let Some(rest) = s.strip_suffix(suffix) {
-            s = rest.trim().to_string();
-        }
-    }
-    // Collapse repeated spaces
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
@@ -155,11 +179,10 @@ fn match_media(s: &str) -> Option<FastPathMatch> {
         | "lower volume"
         | "decrease volume"
         | "softer" => (MediaCommand::VolumeDown, 3, "Turned volume down"),
-        "mute" | "unmute" | "mute audio" | "mute volume" | "mute sound" | "toggle mute" => {
+        "toggle mute" | "toggle audio mute" | "toggle sound mute" => {
             (MediaCommand::VolumeMute, 1, "Toggled audio mute")
         }
-        "pause" | "play" | "play pause" | "pause music" | "play music" | "resume music"
-        | "pause video" | "play video" | "resume video" => {
+        "play pause" | "toggle play" | "toggle pause" | "toggle playback" => {
             (MediaCommand::PlayPause, 1, "Toggled play / pause")
         }
         "next track" | "next song" | "skip song" | "skip track" => {
@@ -225,8 +248,8 @@ fn match_shortcut(s: &str) -> Option<FastPathMatch> {
     if matches!(s, "scroll down" | "page down") {
         return Some(FastPathMatch::Action {
             action: AgentAction::Scroll {
-                x: 500.0,
-                y: 500.0,
+                x: None,
+                y: None,
                 delta_y: -6,
                 delta_x: 0,
             },
@@ -236,8 +259,8 @@ fn match_shortcut(s: &str) -> Option<FastPathMatch> {
     if matches!(s, "scroll up" | "page up") {
         return Some(FastPathMatch::Action {
             action: AgentAction::Scroll {
-                x: 500.0,
-                y: 500.0,
+                x: None,
+                y: None,
                 delta_y: 6,
                 delta_x: 0,
             },
@@ -275,9 +298,15 @@ fn match_shortcut(s: &str) -> Option<FastPathMatch> {
     })
 }
 
-fn match_web_search(s: &str) -> Option<FastPathMatch> {
+fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let lower = s.to_ascii_lowercase();
+    lower.starts_with(prefix).then(|| &s[prefix.len()..])
+}
+
+fn match_web_search(raw_stripped: &str) -> Option<FastPathMatch> {
+    let trimmed = raw_stripped.trim().trim_end_matches(['!', '?']);
     for prefix in ["google ", "search google for ", "search the web for "] {
-        if let Some(query) = s.strip_prefix(prefix) {
+        if let Some(query) = strip_prefix_ci(trimmed, prefix) {
             let q = query.trim();
             if !q.is_empty() {
                 let encoded = url_encode_query(q);
@@ -291,7 +320,7 @@ fn match_web_search(s: &str) -> Option<FastPathMatch> {
         }
     }
     for prefix in ["search youtube for ", "youtube search "] {
-        if let Some(query) = s.strip_prefix(prefix) {
+        if let Some(query) = strip_prefix_ci(trimmed, prefix) {
             let q = query.trim();
             if !q.is_empty() {
                 let encoded = url_encode_query(q);
@@ -307,28 +336,29 @@ fn match_web_search(s: &str) -> Option<FastPathMatch> {
     None
 }
 
-fn match_open_url(s: &str) -> Option<FastPathMatch> {
+fn match_open_url(raw_stripped: &str, cleaned_lower: &str) -> Option<FastPathMatch> {
     static DOMAIN_RE: OnceLock<Regex> = OnceLock::new();
     let re = DOMAIN_RE.get_or_init(|| {
-        Regex::new(r"^(?:open|go to|visit|browse to)\s+((?:https?://)?[a-z0-9-]+(?:\.[a-z0-9-]+)+(?:/\S*)?)$")
+        Regex::new(r"(?i)^(?:open|go to|visit|browse to)\s+((?:https?://)?[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+(?:/\S*)?)$")
             .expect("valid domain regex")
     });
 
-    if let Some(caps) = re.captures(s) {
+    if let Some(caps) = re.captures(raw_stripped.trim()) {
         let raw_url = caps.get(1)?.as_str();
-        let url = if raw_url.starts_with("http://") || raw_url.starts_with("https://") {
+        let lower_url = raw_url.to_ascii_lowercase();
+        let url = if lower_url.starts_with("http://") || lower_url.starts_with("https://") {
             raw_url.to_string()
         } else {
             format!("https://{raw_url}")
         };
         return Some(FastPathMatch::Action {
-            action: AgentAction::OpenUrl { url: url.clone() },
+            action: AgentAction::OpenUrl { url },
             summary: format!("Opened {raw_url}"),
         });
     }
 
     // Friendly well-known single-site shortcuts
-    let site = match s {
+    let site = match cleaned_lower {
         "open youtube" | "go to youtube" => Some(("https://www.youtube.com", "YouTube")),
         "open gmail" | "go to gmail" => Some(("https://mail.google.com", "Gmail")),
         "open github" | "go to github" => Some(("https://github.com", "GitHub")),
@@ -444,6 +474,38 @@ mod tests {
         ));
 
         assert!(matches!(
+            try_match_fast_path("open https://example.com/Docs/ReportA?Tab=Overview"),
+            Some(FastPathMatch::Action {
+                action: AgentAction::OpenUrl { url },
+                ..
+            }) if url == "https://example.com/Docs/ReportA?Tab=Overview"
+        ));
+
+        assert!(matches!(
+            try_match_fast_path("scroll down"),
+            Some(FastPathMatch::Action {
+                action: AgentAction::Scroll {
+                    x: None,
+                    y: None,
+                    delta_y: -6,
+                    ..
+                },
+                ..
+            })
+        ));
+
+        assert!(matches!(
+            try_match_fast_path("toggle mute"),
+            Some(FastPathMatch::Action {
+                action: AgentAction::MediaControl {
+                    command: MediaCommand::VolumeMute,
+                    ..
+                },
+                ..
+            })
+        ));
+
+        assert!(matches!(
             try_match_fast_path("stop"),
             Some(FastPathMatch::Cancel)
         ));
@@ -451,6 +513,10 @@ mod tests {
 
     #[test]
     fn defers_compound_or_visual_commands_to_ai_tiers() {
+        assert!(try_match_fast_path("mute").is_none());
+        assert!(try_match_fast_path("unmute").is_none());
+        assert!(try_match_fast_path("pause").is_none());
+        assert!(try_match_fast_path("play").is_none());
         assert!(try_match_fast_path("open settings and turn on dark mode").is_none());
         assert!(try_match_fast_path("open chrome and search for flights to paris").is_none());
         assert!(try_match_fast_path("where is the export button?").is_none());

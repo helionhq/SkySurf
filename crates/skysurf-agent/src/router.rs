@@ -89,12 +89,19 @@ pub async fn route_utterance(
 fn interpret_subq_decision(d: TriageDecision, active_mode: AgentMode, cfg: &Config) -> RoutePlan {
     let min_conf = cfg.decision.fast_route_confidence.clamp(0.4, 0.99);
 
-    // If SubQ confidently identified a direct single local command in Drive mode, execute with 0 LLM calls!
+    // If SubQ confidently identified a direct single local command in Drive mode, execute with 0 LLM calls.
+    // For ScrollUp/ScrollDown hints, require `!d.needs_ui_tree` so pane-targeted requests
+    // ("scroll down in the chat pane") go to the UI/vision planner instead of blind cursor scrolling.
+    let scroll_needs_context = matches!(
+        d.fast_command,
+        FastCommandHint::ScrollUp | FastCommandHint::ScrollDown
+    ) && d.needs_ui_tree;
     if active_mode == AgentMode::Drive
         && d.route == IntentRoute::FastLocalCommand
         && d.route_confidence >= min_conf
         && d.fast_command != FastCommandHint::None
         && d.fast_command_confidence >= min_conf
+        && !scroll_needs_context
     {
         if let Some(action) = d.fast_command.to_action() {
             let summary = action.hud_label();
@@ -117,10 +124,11 @@ fn interpret_subq_decision(d: TriageDecision, active_mode: AgentMode, cfg: &Conf
         active_mode
     };
 
-    // Only use tool-less quick_answer when no screen inspection is needed; whenever seeing
-    // the screen is helpful, keep tools enabled so Skysurf can draw and write on-screen notes!
-    let quick_answer_only =
-        d.route == IntentRoute::QuickAnswer && d.route_confidence >= 0.70 && !d.needs_screenshot;
+    // Only use tool-less quick_answer when neither screenshot nor UI tree inspection is needed.
+    let quick_answer_only = d.route == IntentRoute::QuickAnswer
+        && d.route_confidence >= 0.70
+        && !d.needs_screenshot
+        && !d.needs_ui_tree;
 
     let route_label = match (effective_mode, quick_answer_only) {
         (_, true) => format!("SubQ Snap · Quick answer ({}ms)", d.elapsed_ms),

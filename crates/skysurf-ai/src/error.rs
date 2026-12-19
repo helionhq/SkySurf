@@ -33,6 +33,10 @@ pub enum AiError {
     #[error("parse error: {0}")]
     Parse(String),
 
+    /// The request could not be built locally (for example, malformed or insecure URL).
+    #[error("invalid request: {0}")]
+    InvalidRequest(String),
+
     /// The operation was cancelled (session closed, receiver dropped).
     #[error("operation cancelled")]
     Cancelled,
@@ -53,6 +57,7 @@ impl AiError {
             | AiError::VisionNotSupported { .. }
             | AiError::WebSocket(_)
             | AiError::Parse(_)
+            | AiError::InvalidRequest(_)
             | AiError::Cancelled => false,
         }
     }
@@ -74,6 +79,9 @@ impl AiError {
     }
 
     pub(crate) fn from_reqwest(err: reqwest::Error) -> Self {
+        if err.is_builder() {
+            return AiError::InvalidRequest(err.to_string());
+        }
         if err.is_decode() {
             return AiError::Parse(err.to_string());
         }
@@ -117,6 +125,7 @@ mod tests {
         }
         assert!(AiError::Network("reset".into()).is_retryable());
         assert!(!AiError::Parse("x".into()).is_retryable());
+        assert!(!AiError::InvalidRequest("bad url".into()).is_retryable());
         assert!(!AiError::MissingApiKey("x").is_retryable());
         assert!(!AiError::Cancelled.is_retryable());
         assert!(!AiError::VisionNotSupported {

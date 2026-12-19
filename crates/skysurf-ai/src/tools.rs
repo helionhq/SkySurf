@@ -238,14 +238,14 @@ fn def_clear_annotations() -> Value {
 fn def_read_screen() -> Value {
     tool(
         "read_screen",
-        &format!("Capture a fresh screenshot (optionally a zoomed region) and UI element tree. {GRID_NOTE}"),
+        &format!("Capture a fresh screenshot and UI element tree (when `region` is supplied, captures a zoomed screenshot of that region; all action coordinates remain on the 0..1000 full-monitor grid). {GRID_NOTE}"),
         json!({
             "region": {
                 "type": "array",
                 "items": { "type": "number", "minimum": 0, "maximum": 1000 },
                 "minItems": 4,
                 "maxItems": 4,
-                "description": "Optional [x, y, w, h] region on the 0..1000 grid; omit for the full screen.",
+                "description": "Optional [x, y, w, h] region on the 0..1000 grid for a zoomed crop (UI element tree is scoped to the crop); omit for the full screen.",
             },
         }),
         &[],
@@ -738,7 +738,10 @@ fn parse_region(args: &Args<'_>) -> Result<Option<[f32; 4]>, AiError> {
     let w = clamp_grid(nums[2]).min(GRID_MAX - x);
     let h = clamp_grid(nums[3]).min(GRID_MAX - y);
     if w <= 0.0 || h <= 0.0 {
-        return Ok(None);
+        return Err(bad(
+            args.tool,
+            format!("`region` crop width and height must be positive, got {v}"),
+        ));
     }
     Ok(Some([x, y, w, h]))
 }
@@ -831,7 +834,7 @@ pub fn parse_tool_call_to_action(name: &str, arguments_json: &str) -> Result<Age
             let mut delta_y = a.opt_i64(&["delta_y", "dy", "amount", "clicks"])?;
             // Accept {"direction": "down", "amount": 3} style calls.
             if let Some(dir) = a.opt_str(&["direction"]) {
-                let mag = delta_y.unwrap_or(3).abs().max(1);
+                let mag = delta_y.unwrap_or(3).clamp(-100, 100).abs().max(1);
                 match normalize_token(&dir).as_str() {
                     "down" => delta_y = Some(-mag),
                     "up" => delta_y = Some(mag),
@@ -839,8 +842,8 @@ pub fn parse_tool_call_to_action(name: &str, arguments_json: &str) -> Result<Age
                 }
             }
             AgentAction::Scroll {
-                x: a.opt_coord(&["x"])?.unwrap_or(500.0),
-                y: a.opt_coord(&["y"])?.unwrap_or(500.0),
+                x: a.opt_coord(&["x"])?,
+                y: a.opt_coord(&["y"])?,
                 delta_y: delta_y
                     .ok_or_else(|| bad(tool, "missing required `delta_y`"))?
                     .clamp(-100, 100) as i32,
@@ -894,8 +897,7 @@ pub fn parse_tool_call_to_action(name: &str, arguments_json: &str) -> Result<Age
                 color: parse_color(a.opt_str(&["color", "colour"])),
                 duration_ms: a
                     .opt_f64(&["duration_ms", "duration", "ttl_ms"])?
-                    .map(|v| v.clamp(0.0, 600_000.0) as u64)
-                    .unwrap_or(15_000),
+                    .map(|v| v.clamp(0.0, 600_000.0) as u64),
             }
         }
         "clear_annotations" => AgentAction::ClearAnnotations,
@@ -1207,8 +1209,8 @@ mod tests {
         assert_eq!(
             parse_tool_call_to_action("scroll", r#"{"x":500,"y":"400","delta_y":"-5"}"#).unwrap(),
             AgentAction::Scroll {
-                x: 500.0,
-                y: 400.0,
+                x: Some(500.0),
+                y: Some(400.0),
                 delta_y: -5,
                 delta_x: 0
             }
@@ -1216,9 +1218,22 @@ mod tests {
         assert_eq!(
             parse_tool_call_to_action("scroll", r#"{"direction":"down","amount":4}"#).unwrap(),
             AgentAction::Scroll {
-                x: 500.0,
-                y: 500.0,
+                x: None,
+                y: None,
                 delta_y: -4,
+                delta_x: 0
+            }
+        );
+        assert_eq!(
+            parse_tool_call_to_action(
+                "scroll",
+                r#"{"direction":"down","amount":-9223372036854775808}"#
+            )
+            .unwrap(),
+            AgentAction::Scroll {
+                x: None,
+                y: None,
+                delta_y: -100,
                 delta_x: 0
             }
         );
@@ -1226,8 +1241,8 @@ mod tests {
             parse_tool_call_to_action("scroll", r#"{"x":1,"y":1,"delta_y":2.6,"delta_x":-1}"#)
                 .unwrap(),
             AgentAction::Scroll {
-                x: 1.0,
-                y: 1.0,
+                x: Some(1.0),
+                y: Some(1.0),
                 delta_y: 3,
                 delta_x: -1
             }
@@ -1348,7 +1363,7 @@ mod tests {
                 to_y: Some(400.0),
                 label: Some("Here".into()),
                 color: AnnotationColor::Amber,
-                duration_ms: 0,
+                duration_ms: Some(0),
             }
         );
         // Defaults match skysurf_core serde defaults.
@@ -1413,6 +1428,10 @@ mod tests {
             AgentAction::ReadScreen { region: None }
         );
         assert!(parse_tool_call_to_action("read_screen", r#"{"region":[1,2,3]}"#).is_err());
+        assert!(parse_tool_call_to_action("read_screen", r#"{"region":[100,100,0,200]}"#).is_err());
+        assert!(
+            parse_tool_call_to_action("read_screen", r#"{"region":[1000,100,50,200]}"#).is_err()
+        );
     }
 
     #[test]

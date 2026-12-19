@@ -1,6 +1,8 @@
 //! Shared low-latency HTTP plumbing (pooled client, status mapping, retry/backoff).
 
 use crate::error::AiError;
+use reqwest::Url;
+use std::net::IpAddr;
 use std::time::Duration;
 
 /// Maximum number of *retries* (not attempts) for transient failures.
@@ -9,10 +11,76 @@ pub(crate) const MAX_RETRIES: u32 = 2;
 pub(crate) const BACKOFF_BASE_MS: u64 = 400;
 /// Upper bound on any single backoff sleep (also caps server `Retry-After`).
 pub(crate) const BACKOFF_CAP_MS: u64 = 8_000;
+/// Maximum bytes read from a non-2xx diagnostic error body.
+const MAX_ERROR_BODY_BYTES: usize = 4_000;
 
-/// Builds a pooled, keep-alive, gzip-enabled client tuned for many small JSON
-/// requests from a low-power laptop CPU.
-pub(crate) fn build_client(timeout_secs: u64) -> Result<reqwest::Client, AiError> {
+fn is_loopback_host(url: &Url) -> bool {
+    match url.host_str() {
+        Some(h) if h.eq_ignore_ascii_case("localhost") => true,
+        Some(h) => {
+            let trimmed = h.trim_start_matches('[').trim_end_matches(']');
+            trimmed.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+        }
+        None => false,
+    }
+}
+
+/// Validates that a provider base URL uses HTTPS for any non-loopback host, and has no fragment.
+/// Plaintext HTTP is permitted ONLY for loopback addresses (e.g. local Ollama or test servers).
+pub(crate) fn validate_provider_url(base: &str) -> Result<Url, AiError> {
+    let url = Url::parse(base.trim())
+        .map_err(|e| AiError::InvalidRequest(format!("invalid provider URL `{base}`: {e}")))?;
+    if url.fragment().is_some() {
+        return Err(AiError::InvalidRequest(format!(
+            "provider URL `{base}` must not contain a fragment"
+        )));
+    }
+    match url.scheme() {
+        "https" => {}
+        "http" if is_loopback_host(&url) => {}
+        "http" => {
+            return Err(AiError::InvalidRequest(format!(
+                "provider URL `{base}` must use https:// for non-loopback hosts"
+            )));
+        }
+        other => {
+            return Err(AiError::InvalidRequest(format!(
+                "unsupported provider URL scheme `{other}`"
+            )));
+        }
+    }
+    if url.host_str().is_none() {
+        return Err(AiError::InvalidRequest(format!(
+            "provider URL `{base}` is missing a host"
+        )));
+    }
+    Ok(url)
+}
+
+fn safe_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 5 {
+            return attempt.error("too many redirects");
+        }
+        let target = attempt.url();
+        // Never allow redirects to downgrade to plaintext HTTP on non-loopback hosts.
+        if target.scheme() != "https" && !(target.scheme() == "http" && is_loopback_host(target)) {
+            return attempt.error("refused redirect to insecure URL");
+        }
+        // Never follow cross-origin redirects that could replay JSON request bodies.
+        if let Some(prev) = attempt.previous().last() {
+            if prev.origin() != target.origin() {
+                return attempt.error("refused cross-origin redirect");
+            }
+        }
+        attempt.follow()
+    })
+}
+
+fn build_client_with_redirect(
+    timeout_secs: u64,
+    redirect: reqwest::redirect::Policy,
+) -> Result<reqwest::Client, AiError> {
     let timeout = Duration::from_secs(timeout_secs.max(1));
     reqwest::Client::builder()
         .user_agent(concat!("skysurf/", env!("CARGO_PKG_VERSION")))
@@ -23,8 +91,21 @@ pub(crate) fn build_client(timeout_secs: u64) -> Result<reqwest::Client, AiError
         .pool_max_idle_per_host(4)
         .connect_timeout(Duration::from_secs(10).min(timeout))
         .timeout(timeout)
+        .redirect(redirect)
         .build()
         .map_err(|e| AiError::Network(format!("failed to build HTTP client: {e}")))
+}
+
+/// Builds a pooled, keep-alive, gzip-enabled client tuned for many small JSON
+/// requests from a low-power laptop CPU. Blocks HTTP downgrades and cross-origin redirects.
+pub(crate) fn build_client(timeout_secs: u64) -> Result<reqwest::Client, AiError> {
+    build_client_with_redirect(timeout_secs, safe_redirect_policy())
+}
+
+/// Builds a client that never follows automatic redirects (used for SubQ decision calls
+/// carrying screenshots so 307/308 redirects cannot replay data to another origin).
+pub(crate) fn build_client_no_redirects(timeout_secs: u64) -> Result<reqwest::Client, AiError> {
+    build_client_with_redirect(timeout_secs, reqwest::redirect::Policy::none())
 }
 
 /// Parses `retry-after-ms` (milliseconds) or `Retry-After` (seconds) headers.
@@ -72,23 +153,50 @@ pub(crate) async fn post_json(
 }
 
 /// Converts a response into body text on 2xx, or `AiError::HttpStatus` otherwise.
+/// For non-2xx responses, reads at most [`MAX_ERROR_BODY_BYTES`] bytes on a best-effort
+/// basis so body-read errors never mask retryable status codes or `Retry-After` headers.
 pub(crate) async fn read_response(
     provider: &'static str,
-    resp: reqwest::Response,
+    mut resp: reqwest::Response,
 ) -> Result<String, AiError> {
     let status = resp.status();
     let retry_after = retry_after_ms(resp.headers());
-    let text = resp.text().await.map_err(AiError::from_reqwest)?;
     if status.is_success() {
-        Ok(text)
-    } else {
-        Err(AiError::HttpStatus {
-            provider,
-            status: status.as_u16(),
-            body: truncate(&text, 4_000),
-            retry_after_ms: retry_after,
-        })
+        return resp.text().await.map_err(AiError::from_reqwest);
     }
+
+    let mut buf = Vec::new();
+    let mut truncated = false;
+    while buf.len() < MAX_ERROR_BODY_BYTES {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                let remaining = MAX_ERROR_BODY_BYTES - buf.len();
+                if chunk.len() > remaining {
+                    buf.extend_from_slice(&chunk[..remaining]);
+                    truncated = true;
+                    break;
+                }
+                buf.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            Err(err) => {
+                if buf.is_empty() {
+                    buf.extend_from_slice(format!("<unreadable error body: {err}>").as_bytes());
+                }
+                break;
+            }
+        }
+    }
+    let mut body = String::from_utf8_lossy(&buf).into_owned();
+    if truncated {
+        body.push('…');
+    }
+    Err(AiError::HttpStatus {
+        provider,
+        status: status.as_u16(),
+        body: truncate(&body, MAX_ERROR_BODY_BYTES),
+        retry_after_ms: retry_after,
+    })
 }
 
 /// Runs `op` with up to [`MAX_RETRIES`] retries on retryable errors.
@@ -130,13 +238,20 @@ pub(crate) fn truncate(s: &str, max_bytes: usize) -> String {
     format!("{}…", &s[..end])
 }
 
-/// Joins a base URL and a path segment without doubling slashes.
-pub(crate) fn join_url(base: &str, path: &str) -> String {
-    format!(
-        "{}/{}",
-        base.trim().trim_end_matches('/'),
-        path.trim_start_matches('/')
-    )
+/// Joins a validated base URL and route path segment(s), preserving any query string
+/// separately instead of appending the path into the query.
+pub(crate) fn join_url(base: &str, path: &str) -> Result<String, AiError> {
+    let mut url = validate_provider_url(base)?;
+    {
+        let mut segments = url.path_segments_mut().map_err(|_| {
+            AiError::InvalidRequest(format!("provider URL `{base}` cannot be a base"))
+        })?;
+        segments.pop_if_empty();
+        for seg in path.split('/').filter(|s| !s.is_empty()) {
+            segments.push(seg);
+        }
+    }
+    Ok(url.into())
 }
 
 #[cfg(test)]
@@ -171,8 +286,21 @@ mod tests {
 
     #[test]
     fn url_join_and_truncate() {
-        assert_eq!(join_url("https://a/v1/", "/x"), "https://a/v1/x");
-        assert_eq!(join_url("https://a/v1", "x"), "https://a/v1/x");
+        assert_eq!(
+            join_url("https://a.example/v1/", "/x").unwrap(),
+            "https://a.example/v1/x"
+        );
+        assert_eq!(
+            join_url("https://a.example/v1", "x").unwrap(),
+            "https://a.example/v1/x"
+        );
+        assert_eq!(
+            join_url("https://a.example/v1?api-version=2025", "chat/completions").unwrap(),
+            "https://a.example/v1/chat/completions?api-version=2025"
+        );
+        assert!(join_url("http://127.0.0.1:11434/v1", "chat/completions").is_ok());
+        assert!(join_url("http://remote.example/v1", "chat/completions").is_err());
+        assert!(join_url("https://a.example/v1#frag", "x").is_err());
         assert_eq!(truncate("héllo", 2), "h…");
         assert_eq!(truncate("abc", 10), "abc");
     }

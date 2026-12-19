@@ -310,8 +310,8 @@ impl ExperientialClient {
         if cfg.api_key.trim().is_empty() {
             return Err(AiError::MissingApiKey(PROVIDER));
         }
+        let endpoint = join_url(&cfg.base_url, "chat/completions")?;
         let http = http::build_client(cfg.timeout_secs)?;
-        let endpoint = join_url(&cfg.base_url, "chat/completions");
         Ok(Self {
             cfg,
             http,
@@ -427,8 +427,12 @@ impl ExperientialClient {
                         tracing::warn!(model = %primary, error = %err, "model rejected image input");
                         match self.fallback_model().map(str::to_string) {
                             Some(fb) => {
-                                self.vision_mode
-                                    .store(VISION_USE_FALLBACK, Ordering::Relaxed);
+                                let _ = self.vision_mode.compare_exchange(
+                                    VISION_UNKNOWN,
+                                    VISION_USE_FALLBACK,
+                                    Ordering::Relaxed,
+                                    Ordering::Relaxed,
+                                );
                                 self.complete_on_fallback(
                                     &fb,
                                     &primary,
@@ -506,17 +510,20 @@ impl ExperientialClient {
 
     /// Verifies the API key and connectivity.
     /// For Vercel AI Gateway (`ai-gateway.vercel.sh`), probes authenticated `GET /v1/credits`
-    /// first because `/v1/models` is public and does not validate keys. For other gateways,
-    /// tries `GET /models` first and falls back to a 1-token completion.
+    /// because `/v1/models` is public and does not validate keys. For other gateways, uses
+    /// `GET /models` only for model discovery and always confirms API key authentication
+    /// with a 1-token completion probe.
     pub async fn health_check(&self) -> Result<String, AiError> {
         let started = Instant::now();
-        let is_vercel = self
-            .cfg
-            .base_url
-            .to_ascii_lowercase()
-            .contains("ai-gateway.vercel.sh");
+        let is_vercel = reqwest::Url::parse(self.cfg.base_url.trim())
+            .ok()
+            .and_then(|u| {
+                u.host_str()
+                    .map(|h| h.eq_ignore_ascii_case("ai-gateway.vercel.sh"))
+            })
+            .unwrap_or(false);
         if is_vercel {
-            let credits_url = join_url(&self.cfg.base_url, "credits");
+            let credits_url = join_url(&self.cfg.base_url, "credits")?;
             let resp = self
                 .http
                 .get(&credits_url)
@@ -548,7 +555,9 @@ impl ExperientialClient {
             });
         }
 
-        let url = join_url(&self.cfg.base_url, "models");
+        // Probe /models for optional catalog discovery (and fast 401/403 detection),
+        // but never treat a 200 catalog response alone as proof of API key validity.
+        let url = join_url(&self.cfg.base_url, "models")?;
         let models_result = async {
             let resp = self
                 .http
@@ -561,7 +570,7 @@ impl ExperientialClient {
         }
         .await;
 
-        match models_result {
+        let catalog_note = match models_result {
             Ok(body) => {
                 let ids: Vec<String> = serde_json::from_str::<Value>(&body)
                     .ok()
@@ -570,51 +579,42 @@ impl ExperientialClient {
                     .iter()
                     .filter_map(|m| m.get("id").and_then(Value::as_str).map(str::to_string))
                     .collect();
-                let has_model = ids.iter().any(|id| id == &self.cfg.model);
-                let ms = started.elapsed().as_millis();
-                Ok(if ids.is_empty() {
-                    format!("{PROVIDER} reachable; API key accepted ({ms} ms)")
-                } else if has_model {
-                    format!(
-                        "{PROVIDER} OK: `{}` available among {} models ({ms} ms)",
-                        self.cfg.model,
-                        ids.len()
-                    )
+                if ids.is_empty() {
+                    None
+                } else if ids.iter().any(|id| id == &self.cfg.model) {
+                    Some(format!("listed among {} models", ids.len()))
                 } else {
-                    format!(
-                        "{PROVIDER} OK: API key accepted, but `{}` is not listed among {} models ({ms} ms)",
-                        self.cfg.model,
-                        ids.len()
-                    )
-                })
+                    Some(format!("not listed among {} catalog models", ids.len()))
+                }
             }
             Err(
                 err @ AiError::HttpStatus {
                     status: 401 | 403, ..
                 },
-            ) => Err(err),
-            Err(_) => {
-                let mut body = self.build_payload(
-                    &self.cfg.model,
-                    &[ChatMessage::user_text("ping")],
-                    &[],
-                    false,
-                );
-                if let Some(obj) = body.as_object_mut() {
-                    obj.insert("max_tokens".into(), json!(1));
-                }
-                let resp = self.send_once(&body).await?;
-                Ok(format!(
-                    "{PROVIDER} OK: `{}` responded ({} ms)",
-                    if resp.model_used.is_empty() {
-                        &self.cfg.model
-                    } else {
-                        &resp.model_used
-                    },
-                    started.elapsed().as_millis()
-                ))
-            }
+            ) => return Err(err),
+            Err(_) => None,
+        };
+
+        let mut body = self.build_payload(
+            &self.cfg.model,
+            &[ChatMessage::user_text("ping")],
+            &[],
+            false,
+        );
+        if let Some(obj) = body.as_object_mut() {
+            obj.insert("max_tokens".into(), json!(1));
         }
+        let resp = self.send_once(&body).await?;
+        let model_name = if resp.model_used.is_empty() {
+            &self.cfg.model
+        } else {
+            &resp.model_used
+        };
+        let ms = started.elapsed().as_millis();
+        Ok(match catalog_note {
+            Some(note) => format!("{PROVIDER} OK: `{model_name}` responded ({note}) ({ms} ms)"),
+            None => format!("{PROVIDER} OK: `{model_name}` responded ({ms} ms)"),
+        })
     }
 }
 
@@ -633,6 +633,28 @@ pub fn is_vision_unsupported_error(err: &AiError) -> bool {
 
 fn body_mentions_vision_unsupported(body: &str) -> bool {
     let b = body.to_ascii_lowercase();
+    // Corrupt/malformed image payloads are transient input errors, not missing vision capability.
+    let payload_data_error = [
+        "corrupt",
+        "cannot decode",
+        "could not decode",
+        "failed to decode",
+        "malformed",
+        "truncated",
+        "too large",
+        "exceeds maximum",
+        "invalid base64",
+        "invalid jpeg",
+        "invalid png",
+        "invalid image data",
+        "invalid image:",
+        "bad image",
+    ]
+    .iter()
+    .any(|k| b.contains(k));
+    if payload_data_error {
+        return false;
+    }
     let topic = [
         "image",
         "vision",
@@ -642,7 +664,7 @@ fn body_mentions_vision_unsupported(body: &str) -> bool {
     ]
     .iter()
     .any(|k| b.contains(k));
-    let negative = [
+    let capability_rejected = [
         "not support",
         "unsupported",
         "doesn't support",
@@ -651,10 +673,13 @@ fn body_mentions_vision_unsupported(body: &str) -> bool {
         "not allowed",
         "not available",
         "not enabled",
-        "cannot",
-        "can't",
+        "cannot read image",
+        "can't read image",
+        "cannot accept image",
+        "can't accept image",
+        "cannot process image",
+        "can't process image",
         "unknown variant",
-        "invalid",
         "text-only",
         "text only",
         "only text",
@@ -662,7 +687,7 @@ fn body_mentions_vision_unsupported(body: &str) -> bool {
     ]
     .iter()
     .any(|k| b.contains(k));
-    topic && negative
+    topic && capability_rejected
 }
 
 fn opt_nonempty_str(v: Option<&Value>) -> Option<String> {
@@ -699,7 +724,8 @@ pub fn parse_chat_response(body: &str) -> Result<LlmResponse, AiError> {
         .ok_or_else(|| AiError::Parse("chat completion has no choices".into()))?;
     let msg = choice
         .get("message")
-        .ok_or_else(|| AiError::Parse("chat completion choice has no message".into()))?;
+        .filter(|m| m.is_object())
+        .ok_or_else(|| AiError::Parse("chat completion choice has no message object".into()))?;
 
     let mut tool_calls = Vec::new();
     if let Some(calls) = msg.get("tool_calls").and_then(Value::as_array) {
@@ -727,20 +753,25 @@ pub fn parse_chat_response(body: &str) -> Result<LlmResponse, AiError> {
         }
     }
 
-    let usage = v.get("usage").filter(|u| u.is_object()).map(|u| {
-        let n = |k: &str| u.get(k).and_then(Value::as_u64).unwrap_or(0);
-        let prompt = n("prompt_tokens");
-        let completion = n("completion_tokens");
-        let total = u
-            .get("total_tokens")
-            .and_then(Value::as_u64)
-            .unwrap_or(prompt + completion);
-        TokenUsage {
-            prompt_tokens: prompt,
-            completion_tokens: completion,
-            total_tokens: total,
+    let usage = match v.get("usage").filter(|u| u.is_object()) {
+        Some(u) => {
+            let n = |k: &str| u.get(k).and_then(Value::as_u64).unwrap_or(0);
+            let prompt = n("prompt_tokens");
+            let completion = n("completion_tokens");
+            let total = match u.get("total_tokens").and_then(Value::as_u64) {
+                Some(t) => t,
+                None => prompt
+                    .checked_add(completion)
+                    .ok_or_else(|| AiError::Parse("token usage total overflow".into()))?,
+            };
+            Some(TokenUsage {
+                prompt_tokens: prompt,
+                completion_tokens: completion,
+                total_tokens: total,
+            })
         }
-    });
+        None => None,
+    };
 
     Ok(LlmResponse {
         content: opt_nonempty_str(msg.get("content")),
@@ -899,6 +930,10 @@ mod tests {
             "max_tokens too large"
         )));
         assert!(!is_vision_unsupported_error(&mk(
+            400,
+            "Invalid image: corrupt JPEG"
+        )));
+        assert!(!is_vision_unsupported_error(&mk(
             500,
             "image not supported"
         )));
@@ -907,7 +942,7 @@ mod tests {
 
     #[test]
     fn payload_reasoning_effort_variants() {
-        let base = cfg("http://x/v1");
+        let base = cfg("https://x.example/v1");
         for (effort, expect_effort, expect_thinking) in [
             ("none", Some("none"), true),
             ("low", Some("low"), false),
@@ -961,8 +996,30 @@ mod tests {
         assert_eq!(r.tool_calls[1].arguments, "{}");
         assert!(r.usage.is_none());
         assert!(parse_chat_response(r#"{"choices": []}"#).is_err());
+        assert!(parse_chat_response(r#"{"choices": [{"message": null}]}"#).is_err());
         assert!(parse_chat_response("not json").is_err());
         assert!(parse_chat_response(r#"{"error": {"message": "boom"}}"#).is_err());
+        // Explicit total_tokens succeeds even when prompt + completion would overflow u64.
+        let explicit_total = json!({
+            "choices": [{"message": {"content": "ok"}}],
+            "usage": {"prompt_tokens": u64::MAX, "completion_tokens": 1, "total_tokens": 42}
+        })
+        .to_string();
+        assert_eq!(
+            parse_chat_response(&explicit_total)
+                .unwrap()
+                .usage
+                .unwrap()
+                .total_tokens,
+            42
+        );
+        // Missing total_tokens returns parse error on overflow instead of panicking.
+        let overflow_total = json!({
+            "choices": [{"message": {"content": "ok"}}],
+            "usage": {"prompt_tokens": u64::MAX, "completion_tokens": 1}
+        })
+        .to_string();
+        assert!(parse_chat_response(&overflow_total).is_err());
     }
 
     #[tokio::test]
@@ -1279,6 +1336,8 @@ mod tests {
                     json!({"data": [{"id": "deepseek-v4.1-flash-1214"}, {"id": "other"}]})
                         .to_string(),
                 )
+            } else if req.path.ends_with("/chat/completions") {
+                MockResponse::json(200, ok_body("deepseek-v4.1-flash-1214"))
             } else {
                 MockResponse::json(500, "unexpected".into())
             }
@@ -1286,11 +1345,29 @@ mod tests {
         .await;
         let client = ExperientialClient::new(cfg(&format!("{}/v1", server.base_url()))).unwrap();
         let msg = client.health_check().await.unwrap();
-        assert!(msg.contains("available"), "{msg}");
+        assert!(msg.contains("listed among 2 models"), "{msg}");
         let reqs = server.requests();
+        assert_eq!(reqs.len(), 2);
         assert_eq!(reqs[0].method, "GET");
         assert_eq!(reqs[0].path, "/v1/models");
-        assert_eq!(reqs[0].header("authorization"), Some("Bearer sk-test-123"));
+        assert_eq!(reqs[1].method, "POST");
+        assert_eq!(reqs[1].path, "/v1/chat/completions");
+        assert_eq!(reqs[1].header("authorization"), Some("Bearer sk-test-123"));
+    }
+
+    #[tokio::test]
+    async fn health_check_rejects_public_models_when_completion_auth_fails() {
+        let server = MockHttp::start(|req, _i| {
+            if req.path.ends_with("/models") {
+                MockResponse::json(200, json!({"data": []}).to_string())
+            } else {
+                MockResponse::json(401, r#"{"error":"invalid api key"}"#.into())
+            }
+        })
+        .await;
+        let client = ExperientialClient::new(cfg(&format!("{}/v1", server.base_url()))).unwrap();
+        let err = client.health_check().await.unwrap_err();
+        assert!(matches!(err, AiError::HttpStatus { status: 401, .. }));
     }
 
     #[tokio::test]
