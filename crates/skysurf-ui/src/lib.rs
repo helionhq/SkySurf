@@ -50,6 +50,9 @@ pub struct HudRenderOutput {
     /// [`HUD_SHADOW_MARGIN`] on every side.
     pub logical_width: u32,
     pub logical_height: u32,
+    /// Maximum vertical line scroll offset when a long confirmation card exceeds the monitor
+    /// height bound (`0` when the full prompt fits without scrolling).
+    pub max_confirm_scroll: usize,
 }
 
 /// Thread-safe (`Send + Sync`) renderer owning the embedded-font glyph cache.
@@ -79,7 +82,7 @@ impl SkysurfRenderer {
         state: &skysurf_core::HudState,
         dpi_scale: f32,
     ) -> HudRenderOutput {
-        hud::render_hud(&self.text, &self.hud_bg, state, dpi_scale, None)
+        hud::render_hud(&self.text, &self.hud_bg, state, dpi_scale, None, None, 0)
     }
 
     /// Renders the floating HUD pill constrained to `max_logical_width` (for example the active
@@ -97,6 +100,30 @@ impl SkysurfRenderer {
             state,
             dpi_scale,
             Some(max_logical_width),
+            None,
+            0,
+        )
+    }
+
+    /// Renders the floating HUD pill constrained to both `max_logical_width` and
+    /// `max_logical_height`, scrolling long confirmation cards by `confirm_scroll_lines` while
+    /// keeping the Cancel and Allow buttons pinned inside the monitor work area.
+    pub fn render_hud_pill_with_bounds(
+        &self,
+        state: &skysurf_core::HudState,
+        dpi_scale: f32,
+        max_logical_width: f32,
+        max_logical_height: f32,
+        confirm_scroll_lines: usize,
+    ) -> HudRenderOutput {
+        hud::render_hud(
+            &self.text,
+            &self.hud_bg,
+            state,
+            dpi_scale,
+            Some(max_logical_width),
+            Some(max_logical_height),
+            confirm_scroll_lines,
         )
     }
 

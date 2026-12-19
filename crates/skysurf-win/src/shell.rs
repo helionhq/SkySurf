@@ -217,9 +217,7 @@ unsafe extern "system" fn ctrl_wndproc(
         },
         WM_TIMER if wparam.0 == TIMER_ID => ui.refresh(),
         WM_DISPLAYCHANGE | WM_SETTINGCHANGE | WM_DPICHANGED => {
-            ui.shared.active_monitor.lock().take();
-            ui.shared.active_capture_bounds.lock().take();
-            ui.shared.capture.notify_display_change();
+            ui.shared.invalidate_display_geometry();
             ui.invalidate_monitor();
             ui.refresh();
             return DefWindowProcW(hwnd, msg, wparam, lparam);

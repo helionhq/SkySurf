@@ -18,7 +18,7 @@ pub mod input;
 
 pub use audio::resample_mono_f32_to_pcm16;
 pub use capture::encode_bgra_to_frame;
-pub use events::{QuickSettingsPatch, ShellEvent, TextKeyEvent};
+pub use events::{QuickSettingsBaseline, QuickSettingsPatch, ShellEvent, TextKeyEvent};
 pub use input::parse_key_chord;
 
 #[cfg(windows)]

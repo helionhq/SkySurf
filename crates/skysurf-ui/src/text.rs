@@ -363,57 +363,117 @@ impl TextEngine {
     }
 
     /// Wraps `text` into lines each no wider than `max_w` WITHOUT truncating or dropping any
-    /// characters (splitting long tokens like file paths across lines when needed).
+    /// characters, preserving significant whitespace (repeated spaces, leading/trailing spaces,
+    /// and spaces at line-break boundaries rendered explicitly with `·` when a wrap would
+    /// otherwise hide them). Long tokens like file paths split cleanly across lines.
     /// Used for security confirmation prompts so every argument remains readable before approval.
     pub fn wrap_untruncated(&self, kind: FontKind, px: f32, text: &str, max_w: f32) -> Vec<String> {
         let mut lines: Vec<String> = Vec::new();
         if max_w <= 0.0 {
             return lines;
         }
-        for para in text.split('\n') {
-            let clean: String = para.chars().map(sanitize).collect();
-            let words: Vec<&str> = clean.split_whitespace().collect();
-            if words.is_empty() {
-                if !lines.is_empty() {
+        let push_char_wrapped = |out: &mut Vec<String>, cur: &mut String, s: &str| {
+            for ch in s.chars() {
+                let mut cand = cur.clone();
+                cand.push(ch);
+                if !cur.is_empty() && self.measure(kind, px, &cand) > max_w {
+                    out.push(std::mem::take(cur));
+                }
+                cur.push(ch);
+            }
+        };
+
+        let paragraphs: Vec<&str> = text.split('\n').collect();
+        for (p_idx, para) in paragraphs.iter().enumerate() {
+            let clean: String = para
+                .chars()
+                .map(|c| if c == '\t' { ' ' } else { sanitize(c) })
+                .collect();
+            if clean.is_empty() {
+                if p_idx + 1 < paragraphs.len() || !lines.is_empty() {
                     lines.push(String::new());
                 }
                 continue;
             }
-            let mut cur = String::new();
-            for word in words {
-                if cur.is_empty() {
-                    if self.measure(kind, px, word) <= max_w {
-                        cur.push_str(word);
-                    } else {
-                        for ch in word.chars() {
-                            let mut cand = cur.clone();
-                            cand.push(ch);
-                            if !cur.is_empty() && self.measure(kind, px, &cand) > max_w {
-                                lines.push(std::mem::take(&mut cur));
-                            }
-                            cur.push(ch);
-                        }
+
+            // Tokenize into alternating runs of spaces (`is_ws = true`) and non-spaces (`false`),
+            // preserving exact run lengths without collapsing repeated spaces.
+            let mut runs: Vec<(bool, String)> = Vec::new();
+            for ch in clean.chars() {
+                let is_ws = ch == ' ';
+                if let Some((last_ws, buf)) = runs.last_mut() {
+                    if *last_ws == is_ws {
+                        buf.push(ch);
+                        continue;
                     }
-                } else {
-                    let cand = format!("{cur} {word}");
+                }
+                runs.push((is_ws, ch.to_string()));
+            }
+
+            let mut cur = String::new();
+            let mut idx = 0usize;
+            while idx < runs.len() {
+                let (is_ws, ref token) = runs[idx];
+                if !is_ws {
+                    let cand = format!("{cur}{token}");
                     if self.measure(kind, px, &cand) <= max_w {
                         cur = cand;
                     } else {
-                        lines.push(std::mem::take(&mut cur));
-                        if self.measure(kind, px, word) <= max_w {
-                            cur.push_str(word);
+                        if !cur.is_empty() {
+                            lines.push(std::mem::take(&mut cur));
+                        }
+                        if self.measure(kind, px, token) <= max_w {
+                            cur.push_str(token);
                         } else {
-                            for ch in word.chars() {
-                                let mut c2 = cur.clone();
-                                c2.push(ch);
-                                if !cur.is_empty() && self.measure(kind, px, &c2) > max_w {
-                                    lines.push(std::mem::take(&mut cur));
-                                }
-                                cur.push(ch);
-                            }
+                            push_char_wrapped(&mut lines, &mut cur, token);
                         }
                     }
+                    idx += 1;
+                    continue;
                 }
+
+                // Whitespace run: preserve verbatim when bounded on both sides on the same row.
+                let is_leading = cur.is_empty();
+                let next_word = runs.get(idx + 1).filter(|(ws, _)| !ws).map(|(_, w)| w);
+                if let Some(word) = next_word {
+                    if !is_leading {
+                        let cand_with_word = format!("{cur}{token}{word}");
+                        if self.measure(kind, px, &cand_with_word) <= max_w {
+                            // Both the exact whitespace run (including repeated spaces like `  `)
+                            // and the following word fit on this row verbatim!
+                            cur = cand_with_word;
+                            idx += 2;
+                            continue;
+                        }
+                        // Wrapping here: a line break would hide the whitespace separator, so
+                        // render the exact separator count explicitly with `·` before wrapping.
+                        let visible_ws: String = "·".repeat(token.len());
+                        let cand_tail = format!("{cur}{visible_ws}");
+                        if self.measure(kind, px, &cand_tail) <= max_w {
+                            lines.push(cand_tail);
+                            cur.clear();
+                        } else {
+                            lines.push(std::mem::take(&mut cur));
+                            push_char_wrapped(&mut lines, &mut cur, &visible_ws);
+                        }
+                        idx += 1;
+                        continue;
+                    }
+                }
+
+                // Leading or trailing whitespace at a line boundary: render explicitly with `·`
+                // so significant spaces (e.g. trailing space in a quoted filename) stay visible.
+                let visible_ws: String = "·".repeat(token.len());
+                let cand = format!("{cur}{visible_ws}");
+                if self.measure(kind, px, &cand) <= max_w {
+                    cur = cand;
+                } else {
+                    if !cur.is_empty() {
+                        lines.push(std::mem::take(&mut cur));
+                    }
+                    push_char_wrapped(&mut lines, &mut cur, &visible_ws);
+                }
+                idx += 1;
             }
             if !cur.is_empty() {
                 lines.push(cur);

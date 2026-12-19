@@ -716,6 +716,8 @@
   let draftRev = 0;
   let saveChain = Promise.resolve();
   let stopPending = false;
+  let stopAckActionSeq = null;
+  let stopMinStatusSeq = 0;
   let stopPollTimer = null;
   let advertisedHistoryRev = null;
   let renderedHistoryRev = null;
@@ -859,6 +861,9 @@
         </div>`;
       row.querySelector('[data-act="use"]')?.addEventListener("click", () => {
         cfg.providers.active_decision_id = p.id;
+        if (p.kind === "local_only") {
+          cfg.decision.enabled = false;
+        }
         syncLocalActive();
         markDirty();
         renderAll();
@@ -1222,11 +1227,13 @@ curl -X POST http://127.0.0.1:${port}/api/v1/commands \\
   });
 
   function saveConfig(silent) {
+    if (!cfg) return Promise.resolve(false);
+    // Capture the exact draft and revision synchronously at the moment Save is requested so
+    // edits made while waiting behind an earlier save are NOT folded into this request.
+    collectForm();
+    const submittedRev = draftRev;
+    const payload = JSON.parse(JSON.stringify(cfg));
     const run = async () => {
-      if (!cfg) return false;
-      collectForm();
-      const submittedRev = draftRev;
-      const payload = JSON.parse(JSON.stringify(cfg));
       try {
         const res = await api("PUT", "/api/v1/config", payload);
         if (draftRev === submittedRev) {
@@ -1309,13 +1316,19 @@ curl -X POST http://127.0.0.1:${port}/api/v1/commands \\
     }, 500);
   }
 
-  function syncStopPending(inFlight) {
-    if (stopPending && inFlight === false) {
-      stopPending = false;
-      clearStopPoll();
-      $("liveBanner").style.display = "block";
-      $("liveBanner").textContent = "Stopped";
+  function syncStopPending(inFlight, actionSeq, statusRequestSeq) {
+    if (!stopPending || inFlight !== false) return;
+    // Ignore stale status GETs started before the Stop acknowledgment.
+    if (typeof statusRequestSeq === "number" && statusRequestSeq < stopMinStatusSeq) return;
+    // Ignore stale buffered SSE or status samples whose server action_seq predates the Stop ack.
+    if (stopAckActionSeq !== null && (typeof actionSeq !== "number" || actionSeq < stopAckActionSeq)) {
+      return;
     }
+    stopPending = false;
+    stopAckActionSeq = null;
+    clearStopPoll();
+    $("liveBanner").style.display = "block";
+    $("liveBanner").textContent = "Stopped";
   }
 
   async function runQuick() {
@@ -1323,6 +1336,7 @@ curl -X POST http://127.0.0.1:${port}/api/v1/commands \\
     if (!cmd) return;
     $("quickCmd").value = "";
     stopPending = false;
+    stopAckActionSeq = null;
     clearStopPoll();
     $("btnRunQuick").disabled = true;
     $("btnStopNow").style.display = "inline-flex";
@@ -1331,6 +1345,7 @@ curl -X POST http://127.0.0.1:${port}/api/v1/commands \\
     try {
       const r = await api("POST", "/api/v1/commands", { command: cmd });
       stopPending = false;
+      stopAckActionSeq = null;
       clearStopPoll();
       $("liveBanner").textContent = (r.summary || "Done") + " (" + r.tier_used + " · " + r.elapsed_ms + "ms)";
       await refreshStatus();
@@ -1350,11 +1365,18 @@ curl -X POST http://127.0.0.1:${port}/api/v1/commands \\
       $("liveBanner").style.display = "block";
       if (r.in_flight) {
         stopPending = true;
+        stopAckActionSeq = typeof r.action_seq === "number" ? r.action_seq : null;
+        // Require any status GET confirming Stop to have started AFTER this acknowledgment.
+        stopMinStatusSeq = statusSeq + 1;
+        if (statusRefreshPromise) {
+          statusRefreshAgain = true;
+        }
         $("liveBanner").textContent = "Stop requested. Waiting for active desktop action to finish...";
         toast("Stop requested (active action still finishing)");
         scheduleStopPoll();
       } else {
         stopPending = false;
+        stopAckActionSeq = null;
         clearStopPoll();
         $("liveBanner").textContent = "Stopped";
         toast("Emergency stop confirmed");
@@ -1421,7 +1443,7 @@ curl -X POST http://127.0.0.1:${port}/api/v1/commands \\
         $("liveDot").classList.toggle("live", !!st.busy);
         $("liveStatusText").textContent = st.busy ? (st.hud.headline || "Working...") : "Ready in tray";
         $("btnStopNow").style.display = (st.busy || st.in_flight) ? "inline-flex" : "none";
-        syncStopPending(st.in_flight);
+        syncStopPending(st.in_flight, st.action_seq, seq);
         renderHistory(st.history);
         if (typeof st.history_rev === "number") {
           renderedHistoryRev = st.history_rev;
@@ -1454,12 +1476,41 @@ curl -X POST http://127.0.0.1:${port}/api/v1/commands \\
     renderAll();
   }
 
-  function startEvents() {
+  let activeEventSource = null;
+  let sseReconnectTimer = null;
+
+  async function startEvents() {
     if (!TOKEN) return;
-    const es = new EventSource("/api/v1/events?token=" + encodeURIComponent(TOKEN));
+    if (sseReconnectTimer) {
+      clearTimeout(sseReconnectTimer);
+      sseReconnectTimer = null;
+    }
+    if (activeEventSource) {
+      activeEventSource.close();
+      activeEventSource = null;
+    }
+    // Mint a short-lived stream-only token via Authorization header so the full-authority
+    // session bearer token never appears in the EventSource URL.
+    let streamToken;
+    try {
+      const r = await api("POST", "/api/v1/events/token");
+      streamToken = r.token;
+    } catch {
+      sseReconnectTimer = setTimeout(() => { startEvents(); }, 2000);
+      return;
+    }
+    const es = new EventSource("/api/v1/events?token=" + encodeURIComponent(streamToken));
+    activeEventSource = es;
     es.onopen = () => {
       if (advertisedHistoryRev !== null && advertisedHistoryRev !== renderedHistoryRev) {
         scheduleStatusRefresh();
+      }
+    };
+    es.onerror = () => {
+      es.close();
+      if (activeEventSource === es) activeEventSource = null;
+      if (!sseReconnectTimer) {
+        sseReconnectTimer = setTimeout(() => { startEvents(); }, 2000);
       }
     };
     es.onmessage = (ev) => {
@@ -1470,7 +1521,7 @@ curl -X POST http://127.0.0.1:${port}/api/v1/commands \\
           ? (d.headline || "Working...")
           : (d.in_flight ? "Stopping active action..." : (d.phase === "listening" ? "Listening..." : "Ready in tray"));
         $("btnStopNow").style.display = (d.busy || d.in_flight) ? "inline-flex" : "none";
-        syncStopPending(d.in_flight);
+        syncStopPending(d.in_flight, d.action_seq, null);
         if (typeof d.history_rev === "number") {
           if (advertisedHistoryRev === null || d.history_rev > advertisedHistoryRev) {
             advertisedHistoryRev = d.history_rev;

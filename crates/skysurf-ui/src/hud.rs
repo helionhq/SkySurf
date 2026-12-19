@@ -660,29 +660,42 @@ fn controls_width(text: &TextEngine, s: f32, controls: Controls) -> f32 {
     }
 }
 
+struct ConfirmWrappedLayout {
+    lines: Vec<String>,
+    total_lines: usize,
+    scroll_offset: usize,
+    visible_lines: usize,
+    max_scroll: usize,
+}
+
 struct LayoutPlan {
     w: f32,
     h: f32,
     corner_r: f32,
     /// When `Confirming` text does not fit on a single row beside Cancel/Allow within the monitor
-    /// width, holds the complete untruncated wrapped lines rendered above a dedicated button row.
-    confirm_wrapped: Option<Vec<String>>,
+    /// width, holds the complete untruncated wrapped lines (with optional vertical scrolling when
+    /// the card would otherwise exceed the monitor height) rendered above a dedicated button row.
+    confirm_wrapped: Option<ConfirmWrappedLayout>,
 }
 
 const CONFIRM_LINE_H: f32 = 19.0;
 const CONFIRM_TOP_PAD: f32 = 13.0;
 const CONFIRM_BTN_GAP: f32 = 10.0;
 const CONFIRM_BOTTOM_PAD: f32 = 10.0;
+const CONFIRM_SCROLLBAR_W: f32 = 10.0;
 
-/// Plans capsule dimensions bounded by `max_logical_width` (when supplied by the monitor layout).
-/// Normal phases keep the fixed 46px single-row capsule. Confirming prompts stay single-row when
-/// the entire confirmation summary fits cleanly alongside Cancel/Allow, and expand into a full-text
-/// wrapped glass card when longer so command targets, paths, and arguments are never hidden.
+/// Plans capsule dimensions bounded by `max_logical_width` and `max_logical_height` (when supplied
+/// by the monitor layout). Normal phases keep the fixed 46px single-row capsule. Confirming prompts
+/// stay single-row when the entire confirmation summary fits cleanly alongside Cancel/Allow, and
+/// expand into a full-text wrapped (and scrollable when taller than the screen) glass card when
+/// longer so command targets, paths, and arguments are never hidden and buttons stay on-screen.
 fn plan_layout(
     state: &HudState,
     text: &TextEngine,
     s: f32,
     max_logical_width: Option<f32>,
+    max_logical_height: Option<f32>,
+    confirm_scroll_lines: usize,
 ) -> LayoutPlan {
     let controls = controls_for(state.phase);
     let ctrl_w = controls_width(text, s, controls);
@@ -724,21 +737,44 @@ fn plan_layout(
 
     // Expanded wrapped glass card: full width up to monitor cap, zero truncated arguments.
     let w = max_w;
-    let text_w_px = ((w - PAD_L * 2.0).max(120.0)) * s;
-    let wrapped = text.wrap_untruncated(FontKind::Regular, TEXT_PX * s, &line_text, text_w_px);
-    let line_count = wrapped.len().max(1);
-    let h = (CONFIRM_TOP_PAD
-        + line_count as f32 * CONFIRM_LINE_H
-        + CONFIRM_BTN_GAP
-        + PILL_H
-        + CONFIRM_BOTTOM_PAD)
+    let chrome_h = CONFIRM_TOP_PAD + CONFIRM_BTN_GAP + PILL_H + CONFIRM_BOTTOM_PAD;
+    let max_visible_lines = max_logical_height
+        .filter(|mh| mh.is_finite() && *mh > 0.0)
+        .map(|mh| {
+            let max_card_h = (mh - HUD_SHADOW_MARGIN * 2.0).max(chrome_h + CONFIRM_LINE_H);
+            ((max_card_h - chrome_h) / CONFIRM_LINE_H).floor().max(1.0) as usize
+        });
+
+    let full_text_w_px = ((w - PAD_L * 2.0).max(120.0)) * s;
+    let mut wrapped =
+        text.wrap_untruncated(FontKind::Regular, TEXT_PX * s, &line_text, full_text_w_px);
+    if max_visible_lines.is_some_and(|cap| wrapped.len() > cap) {
+        // Re-wrap slightly narrower to reserve space for the subtle vertical scrollbar track.
+        let scroll_text_w_px = ((w - PAD_L * 2.0 - CONFIRM_SCROLLBAR_W).max(110.0)) * s;
+        wrapped =
+            text.wrap_untruncated(FontKind::Regular, TEXT_PX * s, &line_text, scroll_text_w_px);
+    }
+    let total_lines = wrapped.len().max(1);
+    let visible_lines = match max_visible_lines {
+        Some(cap) => total_lines.min(cap).max(1),
+        None => total_lines,
+    };
+    let max_scroll = total_lines.saturating_sub(visible_lines);
+    let scroll_offset = confirm_scroll_lines.min(max_scroll);
+    let h = (chrome_h + visible_lines as f32 * CONFIRM_LINE_H)
         .ceil()
         .max(HUD_HEIGHT);
     LayoutPlan {
         w,
         h,
         corner_r: 20.0f32.min(h * 0.5),
-        confirm_wrapped: Some(wrapped),
+        confirm_wrapped: Some(ConfirmWrappedLayout {
+            lines: wrapped,
+            total_lines,
+            scroll_offset,
+            visible_lines,
+            max_scroll,
+        }),
     }
 }
 
@@ -858,6 +894,7 @@ fn empty_output() -> HudRenderOutput {
         hit_regions: Vec::new(),
         logical_width: 1,
         logical_height: 1,
+        max_confirm_scroll: 0,
     }
 }
 
@@ -867,6 +904,8 @@ pub(crate) fn render_hud(
     state: &HudState,
     dpi_scale: f32,
     max_logical_width: Option<f32>,
+    max_logical_height: Option<f32>,
+    confirm_scroll_lines: usize,
 ) -> HudRenderOutput {
     if state.phase == HudPhase::Hidden {
         return empty_output();
@@ -876,7 +915,14 @@ pub(crate) fn render_hud(
     } else {
         1.0
     };
-    let plan = plan_layout(state, text, s, max_logical_width);
+    let plan = plan_layout(
+        state,
+        text,
+        s,
+        max_logical_width,
+        max_logical_height,
+        confirm_scroll_lines,
+    );
     let w = plan.w;
     let h = plan.h;
     let total_w = w + HUD_SHADOW_MARGIN * 2.0;
@@ -929,17 +975,28 @@ pub(crate) fn render_hud(
 
     let controls = controls_for(state.phase);
     let cx0 = c.w - PAD_R - controls_width(text, s, controls);
+    let mut max_confirm_scroll = 0usize;
 
-    if let Some(lines) = plan.confirm_wrapped {
-        // Multi-line full-text confirmation card: render every line without truncation, with
-        // Cancel and Allow buttons pinned cleanly along the bottom right.
+    if let Some(wrapped) = plan.confirm_wrapped {
+        // Multi-line full-text confirmation card: render wrapped lines (scrollable when taller
+        // than the monitor height) with Cancel and Allow buttons pinned cleanly along bottom right.
+        max_confirm_scroll = wrapped.max_scroll;
         let px = TEXT_PX * s;
         let cap_h = text.cap_height(FontKind::Regular, px);
         let color = theme::WHITE.alpha(0.94);
+        let right_pad = if wrapped.max_scroll > 0 {
+            PAD_L + CONFIRM_SCROLLBAR_W
+        } else {
+            PAD_L
+        };
         let fx0 = c.g.x(PAD_L);
-        let fx1 = c.g.x(c.w - PAD_L);
-        for (idx, line) in lines.iter().enumerate() {
-            let row_mid = CONFIRM_TOP_PAD + idx as f32 * CONFIRM_LINE_H + CONFIRM_LINE_H * 0.5;
+        let fx1 = c.g.x(c.w - right_pad);
+        let end_idx = (wrapped.scroll_offset + wrapped.visible_lines).min(wrapped.lines.len());
+        for (vis_idx, line) in wrapped.lines[wrapped.scroll_offset..end_idx]
+            .iter()
+            .enumerate()
+        {
+            let row_mid = CONFIRM_TOP_PAD + vis_idx as f32 * CONFIRM_LINE_H + CONFIRM_LINE_H * 0.5;
             let baseline = c.g.y(row_mid) + cap_h * 0.5;
             text.draw_clipped(
                 &mut c.pm,
@@ -953,8 +1010,59 @@ pub(crate) fn render_hud(
                 fx1,
             );
         }
+        // Subtle vertical scrollbar + scroll range label when confirmation overflows vertically.
+        if wrapped.max_scroll > 0 {
+            let track_x = c.w - PAD_R - 3.0;
+            let track_y = CONFIRM_TOP_PAD + 2.0;
+            let track_h = (wrapped.visible_lines as f32 * CONFIRM_LINE_H - 4.0).max(16.0);
+            draw::fill_rrect(
+                &mut c.pm,
+                c.g.x(track_x),
+                c.g.y(track_y),
+                c.g.p(3.0).max(2.0),
+                c.g.p(track_h),
+                c.g.p(1.5),
+                theme::WHITE.alpha(0.12),
+            );
+            let frac = (wrapped.visible_lines as f32 / wrapped.total_lines as f32).clamp(0.15, 1.0);
+            let thumb_h = (track_h * frac).max(12.0).min(track_h);
+            let scroll_ratio = wrapped.scroll_offset as f32 / wrapped.max_scroll as f32;
+            let thumb_y = track_y + (track_h - thumb_h) * scroll_ratio;
+            draw::fill_rrect(
+                &mut c.pm,
+                c.g.x(track_x),
+                c.g.y(thumb_y),
+                c.g.p(3.0).max(2.0),
+                c.g.p(thumb_h),
+                c.g.p(1.5),
+                theme::WHITE.alpha(0.45),
+            );
+        }
+
         let prompt_id = state.confirm.as_ref().map(|p| p.prompt_id).unwrap_or(0);
         let btn_center_y = c.h - CONFIRM_BOTTOM_PAD - PILL_H * 0.5;
+        if wrapped.max_scroll > 0 {
+            let hint_px = (PILL_TEXT_PX - 1.0) * s;
+            let hint = format!(
+                "Scroll · lines {}-{} of {}",
+                wrapped.scroll_offset + 1,
+                end_idx,
+                wrapped.total_lines
+            );
+            let hint_baseline =
+                c.g.y(btn_center_y) + text.cap_height(FontKind::Regular, hint_px) * 0.5;
+            text.draw_clipped(
+                &mut c.pm,
+                FontKind::Regular,
+                hint_px,
+                &hint,
+                c.g.x(PAD_L),
+                hint_baseline,
+                theme::WHITE.alpha(0.48),
+                c.g.x(PAD_L),
+                c.g.x((cx0 - FIELD_GAP).max(PAD_L)),
+            );
+        }
         let btn_hit_top = (btn_center_y - PILL_H * 0.5 - 4.0).max(0.0);
         let btn_hit_h = (c.h - btn_hit_top).max(PILL_H);
         c.pill_button_at(
@@ -1037,6 +1145,7 @@ pub(crate) fn render_hud(
         hit_regions,
         logical_width: total_w.ceil() as u32,
         logical_height: total_h.ceil() as u32,
+        max_confirm_scroll,
     }
 }
 

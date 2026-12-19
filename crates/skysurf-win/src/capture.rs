@@ -104,6 +104,8 @@ pub fn encode_bgra_to_frame(
         image_width: dw,
         image_height: dh,
         capture_bounds: out_bounds,
+        monitor_bounds: capture_bounds,
+        display_epoch: 0,
         virtual_desktop,
         luma_signature,
         capture_ms,
@@ -936,6 +938,7 @@ mod native {
                 })
                 .map(|mut frame| {
                     frame.capture_ms = started.elapsed().as_millis() as u64;
+                    frame.display_epoch = req.display_epoch;
                     frame
                 });
             let _ = reply.send(result);

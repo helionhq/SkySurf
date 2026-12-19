@@ -141,6 +141,10 @@ pub struct HudState {
     pub hovered: Option<HudHitAction>,
     /// Pending confirmation prompt when in `HudPhase::Confirming`.
     pub confirm: Option<ConfirmPrompt>,
+    /// Monotonic state revision assigned by the engine so delayed HUD publishes cannot
+    /// overwrite newer snapshots on the native shell.
+    #[serde(default)]
+    pub revision: u64,
     /// Monotonic animation time in milliseconds.
     pub tick_ms: u64,
     /// Total elapsed task time in milliseconds.
@@ -164,6 +168,7 @@ impl Default for HudState {
             mic_muted: false,
             hovered: None,
             confirm: None,
+            revision: 0,
             tick_ms: 0,
             task_elapsed_ms: 0,
         }

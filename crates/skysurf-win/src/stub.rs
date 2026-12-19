@@ -2,7 +2,7 @@
 //! All platform calls are delegated to `skysurf_core::MockPlatformBackend`.
 //! `mock()` and `emit_shell_event()` are headless-only test hooks.
 
-use crate::events::{QuickSettingsPatch, ShellEvent};
+use crate::events::{QuickSettingsBaseline, QuickSettingsPatch, ShellEvent};
 use anyhow::{bail, Result};
 use async_trait::async_trait;
 use parking_lot::{Condvar, Mutex};
@@ -95,8 +95,7 @@ impl WinPlatformBackend {
             .events
             .send(ShellEvent::QuickSettingsSubmitted(Box::new(
                 QuickSettingsPatch {
-                    base_active_llm_id: config.providers.active_llm_id,
-                    base_active_decision_id: config.providers.active_decision_id,
+                    baseline: QuickSettingsBaseline::from_config(&config),
                     ..QuickSettingsPatch::default()
                 },
             )));

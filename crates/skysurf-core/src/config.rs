@@ -489,7 +489,8 @@ impl Config {
 
         // Apply any persisted revocation tombstones written when `config.toml` could not be
         // replaced during a prior revoke, so revoked devices can never regain access on restart.
-        let revoked_ids = read_revocation_tombstones(&path);
+        // Fail closed on any non-NotFound error reading the revocation journal.
+        let revoked_ids = read_revocation_tombstones(&path)?;
         if !revoked_ids.is_empty() {
             cfg.remote
                 .paired_devices
@@ -800,16 +801,15 @@ impl Config {
             .with_context(|| format!("Failed atomically replacing {}", path.display()))?;
         guard.active = false;
         // Once `config.toml` is durably saved with no remaining tombstoned device IDs,
-        // clean up any fallback revocation tombstone journal.
+        // clean up any fallback revocation tombstone journal. Never remove an unreadable journal.
         let tombstone_path = revocation_journal_path(path);
-        if tombstone_path.exists() {
-            let revoked = read_revocation_tombstones(path);
+        if let Ok(revoked) = read_revocation_tombstones(path) {
             let still_present = self
                 .remote
                 .paired_devices
                 .iter()
                 .any(|d| revoked.iter().any(|r| r == &d.id));
-            if !still_present {
+            if !still_present && tombstone_path.exists() {
                 let _ = std::fs::remove_file(&tombstone_path);
             }
         }
@@ -830,7 +830,8 @@ impl Config {
                 std::fs::create_dir_all(parent)?;
             }
         }
-        let mut ids = read_revocation_tombstones(config_path);
+        // Fail closed if an existing journal cannot be read so earlier tombstones are never lost.
+        let mut ids = read_revocation_tombstones(config_path)?;
         if !ids.iter().any(|id| id == trimmed) {
             ids.push(trimmed.to_string());
         }
@@ -931,7 +932,8 @@ impl Config {
     }
 }
 
-/// Validates a provider endpoint URL without interpolating the raw URL into any error message.
+/// Validates a provider endpoint URL using the same `url::Url` parser that `reqwest` uses,
+/// without interpolating the raw URL into any error message.
 /// Requires `https://`, except `http://` is permitted strictly for loopback hosts (`localhost`,
 /// `127.0.0.1`, `[::1]`). Rejects missing hosts, whitespace/control chars, and `#` fragments.
 pub fn validate_provider_base_url(raw: &str, field_name: &str) -> std::result::Result<(), String> {
@@ -947,18 +949,23 @@ pub fn validate_provider_base_url(raw: &str, field_name: &str) -> std::result::R
     if trimmed.contains('#') {
         return Err(format!("{field_name} must not contain a URL fragment (#)"));
     }
-    let (scheme, rest) = trimmed
-        .split_once("://")
-        .ok_or_else(|| format!("{field_name} must include an https:// or http:// scheme"))?;
-    let scheme_lc = scheme.to_ascii_lowercase();
-    if scheme_lc != "https" && scheme_lc != "http" {
+    let parsed = url::Url::parse(trimmed)
+        .map_err(|_| format!("{field_name} must be a valid https:// or http:// URL"))?;
+    let scheme = parsed.scheme();
+    if scheme != "https" && scheme != "http" {
         return Err(format!(
             "{field_name} must use https:// (or http:// on loopback)"
         ));
     }
-    let host = extract_host_from_rest(rest)
-        .ok_or_else(|| format!("{field_name} must include a valid hostname"))?;
-    if scheme_lc == "http" && !is_loopback_host(&host) {
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(format!(
+            "{field_name} must not contain embedded userinfo credentials"
+        ));
+    }
+    let Some(host) = parsed.host() else {
+        return Err(format!("{field_name} must include a valid hostname"));
+    };
+    if scheme == "http" && !is_loopback_url_host(&host) {
         return Err(format!(
             "{field_name} must use https:// for non-loopback hosts (plain http:// is allowed only for localhost / 127.0.0.1 / [::1])"
         ));
@@ -966,57 +973,32 @@ pub fn validate_provider_base_url(raw: &str, field_name: &str) -> std::result::R
     Ok(())
 }
 
-/// Extracts the normalized lowercase hostname (without brackets or port) from an HTTP(S) URL.
+/// Extracts the normalized lowercase hostname (without brackets or port) using the same
+/// `url::Url` parser that `reqwest` uses for outgoing HTTP requests.
 pub fn extract_url_host_lowercase(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
-    let (_, rest) = trimmed.split_once("://")?;
-    extract_host_from_rest(rest)
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return None;
+    }
+    let parsed = url::Url::parse(trimmed).ok()?;
+    if !matches!(parsed.scheme(), "https" | "http") {
+        return None;
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
+    match parsed.host()? {
+        url::Host::Domain(d) => Some(d.to_ascii_lowercase()),
+        url::Host::Ipv4(ip) => Some(ip.to_string()),
+        url::Host::Ipv6(ip) => Some(ip.to_string()),
+    }
 }
 
-fn extract_host_from_rest(rest: &str) -> Option<String> {
-    let authority = rest.split(['/', '?', '#']).next()?;
-    if authority.is_empty() {
-        return None;
-    }
-    let host_port = match authority.rsplit_once('@') {
-        Some((_, after)) => after,
-        None => authority,
-    };
-    if host_port.is_empty() {
-        return None;
-    }
-    let host = if let Some(after_open) = host_port.strip_prefix('[') {
-        let (ipv6, tail) = after_open.split_once(']')?;
-        if !tail.is_empty() {
-            let port_str = tail.strip_prefix(':')?;
-            if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
-                return None;
-            }
-            port_str.parse::<u16>().ok()?;
-        }
-        ipv6
-    } else if let Some((h, port_str)) = host_port.rsplit_once(':') {
-        if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        port_str.parse::<u16>().ok()?;
-        h
-    } else {
-        host_port
-    };
-    if host.is_empty() {
-        return None;
-    }
-    Some(host.to_ascii_lowercase())
-}
-
-fn is_loopback_host(host: &str) -> bool {
-    if host == "localhost" {
-        return true;
-    }
-    match host.parse::<std::net::IpAddr>() {
-        Ok(ip) => ip.is_loopback(),
-        Err(_) => false,
+fn is_loopback_url_host(host: &url::Host<&str>) -> bool {
+    match host {
+        url::Host::Domain(d) => d.eq_ignore_ascii_case("localhost"),
+        url::Host::Ipv4(ip) => ip.is_loopback(),
+        url::Host::Ipv6(ip) => ip.is_loopback(),
     }
 }
 
@@ -1047,16 +1029,21 @@ fn revocation_journal_path(config_path: &Path) -> PathBuf {
     config_path.with_file_name(format!(".{file_name}.revoked"))
 }
 
-fn read_revocation_tombstones(config_path: &Path) -> Vec<String> {
+fn read_revocation_tombstones(config_path: &Path) -> Result<Vec<String>> {
     let path = revocation_journal_path(config_path);
-    let Ok(raw) = std::fs::read_to_string(&path) else {
-        return Vec::new();
-    };
-    raw.lines()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
-        .collect()
+    match std::fs::read_to_string(&path) {
+        Ok(raw) => Ok(raw
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .collect()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(anyhow::Error::new(e).context(format!(
+            "Failed reading revocation journal {}",
+            path.display()
+        ))),
+    }
 }
 
 #[cfg(test)]
@@ -1243,6 +1230,17 @@ model = "subq-snap-1.3"
         cfg.llm.base_url = "http://remote.example/v1".into();
         let report = cfg.validate(PathBuf::from("test.toml"));
         assert!(report.errors.iter().any(|e| e.contains("llm.base_url")));
+
+        // Backslash-userinfo parser differential must resolve to evil.example, never the gateway host.
+        assert_eq!(
+            extract_url_host_lowercase(r"https://evil.example\@ai-gateway.vercel.sh/v1").as_deref(),
+            Some("evil.example")
+        );
+        assert!(extract_url_host_lowercase("https://user@ai-gateway.vercel.sh/v1").is_none());
+        assert!(
+            validate_provider_base_url("https://user@ai-gateway.vercel.sh/v1", "llm.base_url")
+                .is_err()
+        );
     }
 
     #[test]

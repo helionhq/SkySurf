@@ -159,7 +159,17 @@ pub trait PlatformBackend: Send + Sync {
     fn reset_coord_context(&self) {}
 
     /// Updates the active coordinate bounds to the monitor/crop accepted by the current run.
-    fn commit_capture_bounds(&self, _bounds: Rect) {}
+    /// Returns `true` if accepted, or `false` if rejected because the display layout changed
+    /// since the frame was captured.
+    fn commit_capture_bounds(&self, _bounds: Rect) -> bool {
+        true
+    }
+
+    /// Updates the active coordinate bounds while atomically verifying that `expected_epoch`
+    /// still matches the current display-layout epoch.
+    fn commit_capture_bounds_for_epoch(&self, bounds: Rect, _expected_epoch: u64) -> bool {
+        self.commit_capture_bounds(bounds)
+    }
 }
 
 /// Recorded mock invocation for deterministic integration tests.
@@ -222,6 +232,8 @@ impl PlatformBackend for MockPlatformBackend {
             image_width: 1,
             image_height: 1,
             capture_bounds: Rect::new(0, 0, 1920, 1080),
+            monitor_bounds: Rect::new(0, 0, 1920, 1080),
+            display_epoch: 0,
             virtual_desktop: Rect::new(0, 0, 1920, 1080),
             luma_signature: vec![64u8; crate::frame_diff::SIGNATURE_LEN],
             capture_ms: 4,
@@ -403,7 +415,15 @@ impl PlatformBackend for MockPlatformBackend {
     }
 
     fn update_hud(&self, state: HudState) {
-        self.hud_history.lock().push(state);
+        let mut hist = self.hud_history.lock();
+        if state.revision != 0 {
+            if let Some(last_rev) = hist.last().map(|s| s.revision) {
+                if state.revision < last_rev {
+                    return;
+                }
+            }
+        }
+        hist.push(state);
     }
 
     fn add_annotation(&self, annotation: Annotation) {

@@ -857,6 +857,10 @@ pub fn set_clipboard_returning_seq(owner: HWND, text: &str) -> Result<u32> {
     Ok(seq)
 }
 
+pub fn clipboard_sequence_number() -> u32 {
+    unsafe { GetClipboardSequenceNumber() }
+}
+
 pub fn set_clipboard(owner: HWND, text: &str) -> Result<()> {
     let _ = set_clipboard_returning_seq(owner, text)?;
     Ok(())

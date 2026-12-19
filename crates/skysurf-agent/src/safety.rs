@@ -119,8 +119,12 @@ pub async fn evaluate_action_safety(
             reason,
         },
         LocalRisk::NeedsReview(hint) => {
+            // An unverified click with no current screenshot of the target window cannot be
+            // safely cleared by multimodal review: fail closed to user confirmation.
+            let missing_visual_for_click =
+                matches!(action, AgentAction::Click { .. }) && latest_screenshot_b64.is_none();
             // Escalate to SubQ Snap 1.3 multimodal safety gate if available
-            if cfg.decision.safety_gate_enabled {
+            if !missing_visual_for_click && cfg.decision.safety_gate_enabled {
                 if let Some(client) = subq {
                     match client
                         .assess_action_risk(user_goal, action, latest_screenshot_b64)
@@ -219,14 +223,28 @@ const DESTRUCTIVE_MULTIWORD_PATTERNS: &[&str] = &[
     "drop database",
 ];
 
-/// Returns true only when `text` contains a destructive shell command at a command-token
-/// boundary (not as an accidental substring inside ordinary words like `"board meeting"`).
+/// Returns true when `text` contains a destructive shell command at a command-token
+/// boundary, including destructive commands passed as arguments to recognized shell or script
+/// interpreters (e.g. `powershell -Command "Remove-Item ..."` or `cmd /c del ...`), without
+/// matching accidental substrings inside ordinary prose like `"board meeting"`.
 fn contains_destructive_command(text: &str) -> bool {
+    contains_destructive_command_inner(text, 0)
+}
+
+fn contains_destructive_command_inner(text: &str, depth: u8) -> bool {
+    if depth > 4 {
+        return true;
+    }
     let lower = text.to_ascii_lowercase();
     for segment in lower.split(['\n', '\r', ';', '|', '&', '`']) {
         let mut s = segment.trim();
-        // Strip leading subshell / prompt markers (`$(`, `(`, `&`, `.`)
+        // Strip leading subshell / prompt markers (`$(`, `(`, `&`, `.`) and surrounding quotes.
         s = s.trim_start_matches(['(', '$', ' ']);
+        if (s.starts_with('"') && s.ends_with('"') && s.len() >= 2)
+            || (s.starts_with('\'') && s.ends_with('\'') && s.len() >= 2)
+        {
+            s = s[1..s.len() - 1].trim();
+        }
         if s.is_empty() {
             continue;
         }
@@ -236,22 +254,173 @@ fn contains_destructive_command(text: &str) -> bool {
         {
             return true;
         }
-        // Extract the leading command token up to whitespace or switch delimiter (`/` or `-` for `del/`).
-        let token_end = s
-            .find(|c: char| c.is_whitespace() || c == '/')
-            .unwrap_or(s.len());
-        let first_tok = &s[..token_end];
+        // Extract the leading command token (preserving quoted executable paths like `"C:\...\powershell.exe"`).
+        let (first_tok, rest) = split_leading_token(s);
         let cmd_name = first_tok
+            .trim_matches(['"', '\''])
             .rsplit(['\\', '/'])
             .next()
             .unwrap_or(first_tok)
             .strip_suffix(".exe")
-            .unwrap_or(first_tok);
-        if DESTRUCTIVE_CMD_TOKENS.contains(&cmd_name) {
+            .unwrap_or_else(|| {
+                first_tok
+                    .trim_matches(['"', '\''])
+                    .rsplit(['\\', '/'])
+                    .next()
+                    .unwrap_or(first_tok)
+            });
+        // Also handle `del/f` (slash switch glued directly to command).
+        let cmd_base = cmd_name.split('/').next().unwrap_or(cmd_name);
+        if DESTRUCTIVE_CMD_TOKENS.contains(&cmd_base) {
             return true;
+        }
+
+        // If the leading token is a recognized shell/script interpreter, inspect its arguments
+        // for destructive or obfuscated/encoded commands.
+        if is_shell_interpreter_app(first_tok) && !rest.is_empty() {
+            let arg_tokens = split_shell_args(rest);
+            if inspect_interpreter_args(&arg_tokens, depth + 1)
+                != InterpreterArgsSafety::ClearlyNonDestructive
+            {
+                return true;
+            }
         }
     }
     false
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InterpreterArgsSafety {
+    ClearlyNonDestructive,
+    DestructiveOrOpaque,
+}
+
+fn split_leading_token(s: &str) -> (&str, &str) {
+    let trimmed = s.trim_start();
+    if let Some(quote) = trimmed.chars().next().filter(|c| *c == '"' || *c == '\'') {
+        if let Some(end_rel) = trimmed[1..].find(quote) {
+            let end = 1 + end_rel + 1;
+            return (&trimmed[..end], trimmed[end..].trim_start());
+        }
+    }
+    match trimmed.find(char::is_whitespace) {
+        Some(idx) => (&trimmed[..idx], trimmed[idx..].trim_start()),
+        None => (trimmed, ""),
+    }
+}
+
+fn split_shell_args(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    for ch in s.chars() {
+        match quote {
+            Some(q) if ch == q => {
+                quote = None;
+            }
+            Some(_) => cur.push(ch),
+            None if ch == '"' || ch == '\'' => {
+                quote = Some(ch);
+            }
+            None if ch.is_whitespace() => {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+            }
+            None => cur.push(ch),
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+/// Inspects arguments passed to a shell/script interpreter. Returns `DestructiveOrOpaque`
+/// whenever the arguments contain an encoded/script flag (`-enc`, `-EncodedCommand`, `-File`),
+/// invoke a destructive command (recursively checked), or pass non-benign / ambiguous flags
+/// whose payload cannot be reliably proven safe.
+fn inspect_interpreter_args(args: &[String], depth: u8) -> InterpreterArgsSafety {
+    if args.is_empty() {
+        return InterpreterArgsSafety::ClearlyNonDestructive;
+    }
+    let mut i = 0usize;
+    let mut extracted_commands: Vec<String> = Vec::new();
+    while i < args.len() {
+        let raw = args[i].trim();
+        let lower = raw.to_ascii_lowercase();
+        // Obfuscated/encoded or external-script execution cannot be proven safe statically.
+        if matches!(
+            lower.as_str(),
+            "-enc" | "-e" | "-ec" | "-encodedcommand" | "-encodedarguments" | "-file" | "-f" | "/f"
+        ) || lower.starts_with("-enc")
+            || lower.starts_with("-encoded")
+        {
+            return InterpreterArgsSafety::DestructiveOrOpaque;
+        }
+        // Known command-introducing switches: everything following is the command payload.
+        if matches!(
+            lower.as_str(),
+            "-command" | "-c" | "/c" | "/k" | "--command"
+        ) {
+            let payload = args[i + 1..].join(" ");
+            if payload.trim().is_empty() {
+                return InterpreterArgsSafety::DestructiveOrOpaque;
+            }
+            extracted_commands.push(payload);
+            break;
+        }
+        // Known benign PowerShell/CMD startup flags that take no value.
+        if matches!(
+            lower.as_str(),
+            "-noprofile"
+                | "-nop"
+                | "-noninteractive"
+                | "-noni"
+                | "-nologo"
+                | "-nol"
+                | "-sta"
+                | "-mta"
+                | "/q"
+                | "/d"
+                | "/a"
+                | "/u"
+        ) {
+            i += 1;
+            continue;
+        }
+        // Known startup flags that consume one following value.
+        if matches!(
+            lower.as_str(),
+            "-windowstyle" | "-w" | "-executionpolicy" | "-ep" | "-inputformat" | "-outputformat"
+        ) {
+            if lower == "-executionpolicy" || lower == "-ep" {
+                // Changing execution policy (e.g. Bypass) warrants mandatory confirmation.
+                return InterpreterArgsSafety::DestructiveOrOpaque;
+            }
+            i += 2;
+            continue;
+        }
+        // Any remaining positional argument or unrecognized switch: treat as command payload
+        // and check recursively; if ambiguous/non-readonly, keep in mandatory confirmation.
+        let payload = args[i..].join(" ");
+        extracted_commands.push(payload);
+        break;
+    }
+
+    if extracted_commands.is_empty() {
+        return InterpreterArgsSafety::ClearlyNonDestructive;
+    }
+    for cmd in extracted_commands {
+        if contains_destructive_command_inner(&cmd, depth) {
+            return InterpreterArgsSafety::DestructiveOrOpaque;
+        }
+        if !is_strictly_readonly_shell_command(&cmd) {
+            // Cannot reliably prove an arbitrary interpreter command is non-destructive.
+            return InterpreterArgsSafety::DestructiveOrOpaque;
+        }
+    }
+    InterpreterArgsSafety::ClearlyNonDestructive
 }
 
 /// Finds the closest trusted UIA element whose bounding box covers `(x, y)` (or center within 18 grid units).
@@ -315,14 +484,15 @@ fn quick_heuristic_risk(
 
         AgentAction::OpenApp { name_or_path, args } => {
             if is_shell_interpreter_app(name_or_path) {
-                let joined = format!("{name_or_path} {}", args.join(" "));
-                if contains_destructive_command(&joined) {
-                    return LocalRisk::DefinitelyHigh(format!(
-                        "Destructive interpreter launch: {name_or_path} {}",
-                        args.join(" ")
-                    ));
-                }
                 if !args.is_empty() {
+                    if inspect_interpreter_args(args, 0)
+                        != InterpreterArgsSafety::ClearlyNonDestructive
+                    {
+                        return LocalRisk::DefinitelyHigh(format!(
+                            "Interpreter command launch requires confirmation: {name_or_path} {}",
+                            args.join(" ")
+                        ));
+                    }
                     return LocalRisk::NeedsReview(format!(
                         "Launching shell/script interpreter with arguments: {name_or_path} {}",
                         args.join(" ")
@@ -687,5 +857,56 @@ mod tests {
                 .await
                 .require_confirmation
         );
+
+        // Destructive interpreter invocations MUST map directly to DefinitelyHigh so SubQ cannot waive them.
+        let open_ps_del = AgentAction::OpenApp {
+            name_or_path: "powershell.exe".into(),
+            args: vec!["-Command".into(), "Remove-Item -Recurse C:\\tmp".into()],
+        };
+        assert!(matches!(
+            quick_heuristic_risk(&open_ps_del, &[], None),
+            LocalRisk::DefinitelyHigh(_)
+        ));
+        let run_ps_del = AgentAction::RunCommand {
+            command: "powershell -NoProfile -Command \"Remove-Item -Force foo.txt\"".into(),
+            shell: "powershell".into(),
+        };
+        assert!(matches!(
+            quick_heuristic_risk(&run_ps_del, &[], None),
+            LocalRisk::DefinitelyHigh(_)
+        ));
+        let run_ps_enc = AgentAction::RunCommand {
+            command: "powershell -EncodedCommand ZQBjAGgAbwA=".into(),
+            shell: "powershell".into(),
+        };
+        assert!(matches!(
+            quick_heuristic_risk(&run_ps_enc, &[], None),
+            LocalRisk::DefinitelyHigh(_)
+        ));
+        let term_cmd_del = AgentAction::TypeText {
+            text: "cmd /c del /f secret.txt".into(),
+            submit: true,
+        };
+        assert!(matches!(
+            quick_heuristic_risk(&term_cmd_del, &[], Some(&term)),
+            LocalRisk::DefinitelyHigh(_)
+        ));
+        // Ordinary prose containing "rd" substring in a browser must remain AlwaysSafe.
+        let browser = WindowInfo {
+            hwnd: 55,
+            title: "Docs".into(),
+            process_name: "chrome.exe".into(),
+            bounds: skysurf_core::Rect::new(0, 0, 1920, 1080),
+            is_foreground: true,
+            is_minimized: false,
+        };
+        let prose = AgentAction::TypeText {
+            text: "board meeting".into(),
+            submit: true,
+        };
+        assert!(matches!(
+            quick_heuristic_risk(&prose, &[], Some(&browser)),
+            LocalRisk::AlwaysSafe
+        ));
     }
 }

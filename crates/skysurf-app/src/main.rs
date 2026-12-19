@@ -227,6 +227,11 @@ fn main() -> Result<()> {
         return runtime.block_on(run_check_config(&runtime_cfg, &cfg_path));
     }
 
+    // Acquire a per-config exclusive OS file lock so two Skysurf tray instances cannot run
+    // concurrently against the same `config.toml` (preventing stale paired-device grants and
+    // competing Control Center listeners on fallback ports).
+    let _instance_lock = acquire_instance_lock(&cfg_path)?;
+
     let (win_backend, shell_rx) = WinPlatformBackend::new(runtime_cfg.clone())?;
     let backend_arc = Arc::new(win_backend.clone());
     let engine = Arc::new(AgentEngine::new(backend_arc.clone(), runtime_cfg.clone()));
@@ -591,15 +596,18 @@ async fn run_event_coordinator(
                     }
                 }
                 TextKeyEvent::Submit => {
-                    if engine.is_confirming() {
-                        engine.resolve_confirmation(true);
-                    } else if let Some(cmd) = engine.take_text_input() {
-                        spawn_command_execution(
-                            engine.clone(),
-                            control_state.clone(),
-                            cmd,
-                            "bar".to_string(),
-                        );
+                    // Never approve a safety confirmation via generic composer Enter so a queued
+                    // submission can never authorize a newly shown prompt; only explicit click on
+                    // the visible Allow button (bound to prompt_id + input timestamp) approves.
+                    if !engine.is_confirming() {
+                        if let Some(cmd) = engine.take_text_input() {
+                            spawn_command_execution(
+                                engine.clone(),
+                                control_state.clone(),
+                                cmd,
+                                "bar".to_string(),
+                            );
+                        }
                     }
                 }
             },
@@ -697,14 +705,25 @@ async fn run_event_coordinator(
                     persisted.general.start_on_login = enabled;
                     if let Err(err) = persisted.save(&cfg_path) {
                         warn!(error = %err, "Failed saving startup preference to config");
-                        let _ = backend.set_startup_enabled(prev_enabled);
-                        engine.show_error(format!(
-                            "Could not save startup preference ({err}); Windows startup entry was restored."
-                        ));
+                        match backend.set_startup_enabled(prev_enabled) {
+                            Ok(()) => {
+                                engine.show_error(format!(
+                                    "Could not save startup preference ({err}); Windows startup entry was restored."
+                                ));
+                            }
+                            Err(rb_err) => {
+                                engine.show_error(format!(
+                                    "Windows startup entry was changed, but saving config failed ({err}) and rollback failed ({rb_err})."
+                                ));
+                            }
+                        }
                     } else {
                         control_state.clear_pending_disk_revocations();
                         control_state.set_persisted_config(persisted.clone());
-                        engine.update_config(persisted.with_env_overrides());
+                        let live_mode = engine.config_snapshot().general.mode;
+                        let mut runtime_cfg = persisted.with_env_overrides();
+                        runtime_cfg.general.mode = live_mode;
+                        engine.update_config(runtime_cfg);
                     }
                 }
             }
@@ -712,13 +731,15 @@ async fn run_event_coordinator(
             ShellEvent::QuickSettingsSubmitted(patch) => {
                 let _commit_guard = control_state.config_commit_lock.lock().await;
                 let mut persisted = control_state.persisted_config_snapshot();
-                match apply_quick_settings_patch(&mut persisted, &patch, &cfg_path) {
+                let live_mode = engine.config_snapshot().general.mode;
+                match apply_quick_settings_patch(&mut persisted, &patch, &cfg_path, live_mode) {
                     Ok(runtime_cfg) => {
                         if let Err(err) = persisted.save(&cfg_path) {
                             warn!(error = %err, "Failed saving updated Quick Settings config");
-                            engine.show_error(format!(
-                                "Quick Settings could not be saved to config.toml: {err}"
-                            ));
+                            let msg =
+                                format!("Quick Settings could not be saved to config.toml: {err}");
+                            engine.show_error(msg.clone());
+                            patch.respond(Err(msg));
                         } else {
                             info!(
                                 model = %runtime_cfg.llm.model,
@@ -728,11 +749,13 @@ async fn run_event_coordinator(
                             control_state.set_persisted_config(persisted);
                             engine.update_config(runtime_cfg.clone());
                             backend.apply_config(&runtime_cfg);
+                            patch.respond(Ok(()));
                         }
                     }
                     Err(msg) => {
                         warn!(error = %msg, "Rejected Quick Settings patch");
-                        engine.show_error(msg);
+                        engine.show_error(msg.clone());
+                        patch.respond(Err(msg));
                     }
                 }
             }
@@ -754,31 +777,73 @@ async fn run_event_coordinator(
 }
 
 /// Applies ONLY explicitly modified Quick Settings fields onto the authoritative persisted
-/// configuration under `config_commit_lock`, returning the validated runtime config.
+/// configuration under `config_commit_lock`, checking every edited field's baseline against the
+/// current persisted snapshot to reject concurrent conflicts while merging unrelated changes.
+/// Preserves `live_mode` on the returned runtime copy whenever `patch.mode` is `None`.
 fn apply_quick_settings_patch(
     persisted: &mut Config,
     patch: &QuickSettingsPatch,
     cfg_path: &Path,
+    live_mode: AgentMode,
 ) -> std::result::Result<Config, String> {
     persisted.ensure_provider_profiles();
+    let base = &patch.baseline;
+
+    let mut conflicts: Vec<&'static str> = Vec::new();
+    let llm_profile_changed = persisted.providers.active_llm_id != base.active_llm_id;
+    let dec_profile_changed = persisted.providers.active_decision_id != base.active_decision_id;
+
+    if patch.llm_api_key.is_some()
+        && (llm_profile_changed || persisted.llm.api_key != base.llm_api_key)
+    {
+        conflicts.push("LLM API key / active LLM provider");
+    }
+    if patch.llm_model.is_some() && (llm_profile_changed || persisted.llm.model != base.llm_model) {
+        conflicts.push("LLM model");
+    }
+    if patch.llm_reasoning_effort.is_some()
+        && (llm_profile_changed
+            || !persisted
+                .llm
+                .reasoning_effort
+                .trim()
+                .eq_ignore_ascii_case(base.llm_reasoning_effort.trim()))
+    {
+        conflicts.push("Reasoning effort");
+    }
+    if patch.voice_api_key.is_some() && persisted.voice.api_key != base.voice_api_key {
+        conflicts.push("AssemblyAI API key");
+    }
+    if patch.decision_api_key.is_some()
+        && (dec_profile_changed || persisted.decision.api_key != base.decision_api_key)
+    {
+        conflicts.push("SubQ API key / active decision provider");
+    }
+    if patch.decision_enabled.is_some() && persisted.decision.enabled != base.decision_enabled {
+        conflicts.push("SubQ enabled toggle");
+    }
+    if patch.voice_hotkey.is_some() && persisted.hotkeys.voice_toggle != base.voice_hotkey {
+        conflicts.push("Voice hotkey");
+    }
+    if patch.text_hotkey.is_some() && persisted.hotkeys.text_input != base.text_hotkey {
+        conflicts.push("Text hotkey");
+    }
+    if patch.bar_position.is_some() && persisted.hud.bar_position != base.bar_position {
+        conflicts.push("HUD bar position");
+    }
+    if patch.mode.is_some() && persisted.general.mode != base.mode {
+        conflicts.push("Default mode");
+    }
+    if !conflicts.is_empty() {
+        return Err(format!(
+            "Settings were updated elsewhere while Quick Settings was open ({}). Close and reopen Quick Settings to apply changes cleanly.",
+            conflicts.join(", ")
+        ));
+    }
 
     let editing_llm = patch.llm_api_key.is_some()
         || patch.llm_model.is_some()
         || patch.llm_reasoning_effort.is_some();
-    if editing_llm && persisted.providers.active_llm_id != patch.base_active_llm_id {
-        return Err(
-            "Active LLM provider changed while Quick Settings was open. Reopen Quick Settings to edit it."
-                .to_string(),
-        );
-    }
-    if patch.decision_api_key.is_some()
-        && persisted.providers.active_decision_id != patch.base_active_decision_id
-    {
-        return Err(
-            "Active decision provider changed while Quick Settings was open. Reopen Quick Settings to edit it."
-                .to_string(),
-        );
-    }
 
     if let Some(ref key) = patch.llm_api_key {
         persisted.llm.api_key = key.clone();
@@ -861,7 +926,10 @@ fn apply_quick_settings_patch(
     if !persisted_report.errors.is_empty() {
         return Err(persisted_report.errors.join("; "));
     }
-    let runtime_cfg = persisted.with_env_overrides();
+    let mut runtime_cfg = persisted.with_env_overrides();
+    if patch.mode.is_none() {
+        runtime_cfg.general.mode = live_mode;
+    }
     let runtime_report = runtime_cfg.validate(cfg_path.to_path_buf());
     if !runtime_report.errors.is_empty() {
         return Err(runtime_report.errors.join("; "));
@@ -926,10 +994,20 @@ async fn start_voice_session(
         return Ok(());
     }
 
+    // Gate PCM forwarding, audio-level forwarding, AND event reading on the SAME publication
+    // decision under `voice_state` so a cancelled/muted startup can NEVER forward microphone
+    // audio to AssemblyAI before publication succeeds.
+    let (fwd_ready_tx, fwd_ready_rx) = oneshot::channel::<()>();
+    let (lvl_ready_tx, lvl_ready_rx) = oneshot::channel::<()>();
+    let (ready_tx, ready_rx) = oneshot::channel::<()>();
+
     // Gate raw PCM audio with instant mic mute toggle (sends digital silence while muted
     // so AssemblyAI WebSocket stays alive without hearing background noise)
     let fwd_muted = muted.clone();
     let forward_task = tokio::spawn(async move {
+        if fwd_ready_rx.await.is_err() {
+            return;
+        }
         while let Some(chunk) = raw_pcm_rx.recv().await {
             let payload = if fwd_muted.load(Ordering::Relaxed) {
                 vec![0u8; chunk.len()]
@@ -946,6 +1024,9 @@ async fn start_voice_session(
     let level_engine = engine.clone();
     let lvl_muted = muted.clone();
     let level_task = tokio::spawn(async move {
+        if lvl_ready_rx.await.is_err() {
+            return;
+        }
         while let Some(rms) = level_rx.recv().await {
             if !lvl_muted.load(Ordering::Relaxed) {
                 level_engine.push_audio_level(rms);
@@ -953,10 +1034,6 @@ async fn start_voice_session(
         }
     });
 
-    // Gate the reader task on `ready_rx` so the session is ALWAYS published into `voice_state`
-    // BEFORE EOF cleanup can inspect it, preventing an immediate disconnect from leaving a
-    // dead session and open mic guard behind.
-    let (ready_tx, ready_rx) = oneshot::channel::<()>();
     let reader_engine = engine.clone();
     let reader_state = control_state;
     let reader_voice_state = voice_state.clone();
@@ -984,26 +1061,22 @@ async fn start_voice_session(
                 }
             }
         }
-        let owned_dead = {
+        // Apply synthetic EOF `Terminated` transition WHILE this dead session still owns
+        // `voice_state` (before releasing the lock) so a replacement session started right after
+        // can never have its Listening HUD hidden by the old reader.
+        {
             let mut vs = reader_voice_state.lock().await;
             if vs.active.as_ref().map(|s| s.id) == Some(session_id) {
+                if !saw_terminated {
+                    let _ = reader_engine
+                        .handle_voice_event(VoiceEvent::Terminated, session_format_turns);
+                }
                 if let Some(dead) = vs.active.take() {
                     dead.dispatch_enabled.store(false, Ordering::Release);
                     dead.forward_task.abort();
                     dead.level_task.abort();
-                    true
-                } else {
-                    false
                 }
-            } else {
-                false
             }
-        };
-        // If AssemblyAI dropped unexpectedly and the final `Terminated` event could not be
-        // delivered (e.g. under channel pressure), synthesize the terminal transition so
-        // the HUD never stays stuck in `Listening...`.
-        if owned_dead && !saw_terminated {
-            let _ = reader_engine.handle_voice_event(VoiceEvent::Terminated, session_format_turns);
         }
     });
 
@@ -1026,6 +1099,8 @@ async fn start_voice_session(
                 vs.connecting = None;
             }
             drop(vs);
+            drop(fwd_ready_tx);
+            drop(lvl_ready_tx);
             drop(ready_tx);
             stop_voice_session(session).await;
             return Ok(());
@@ -1036,6 +1111,8 @@ async fn start_voice_session(
         let needs_sync = dict_rev.load(Ordering::SeqCst) != start_dict_rev;
         (old, needs_sync)
     };
+    let _ = fwd_ready_tx.send(());
+    let _ = lvl_ready_tx.send(());
     let _ = ready_tx.send(());
 
     if let Some(old) = prev {
@@ -1387,6 +1464,48 @@ fn render_visual_demo(out_dir: &Path) -> Result<()> {
 
     println!("Rendered Skysurf visual previews to {}", out_dir.display());
     Ok(())
+}
+
+/// Acquires an exclusive non-blocking OS lock file next to `cfg_path` for the lifetime of the
+/// process so a second Skysurf instance cannot load stale paired-device grants or overwrite
+/// revocations performed by the active instance.
+fn acquire_instance_lock(cfg_path: &Path) -> Result<std::fs::File> {
+    if let Some(parent) = cfg_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).with_context(|| {
+                format!("Failed to create config directory {}", parent.display())
+            })?;
+        }
+    }
+    let file_name = cfg_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("config.toml");
+    let lock_path = cfg_path.with_file_name(format!(".{file_name}.lock"));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = opts
+        .open(&lock_path)
+        .with_context(|| format!("Failed opening instance lock {}", lock_path.display()))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => {
+            anyhow::bail!(
+                "Another Skysurf instance is already running for {} (lock held at {}). Close the existing instance first.",
+                cfg_path.display(),
+                lock_path.display()
+            );
+        }
+        Err(std::fs::TryLockError::Error(e)) => Err(anyhow::Error::new(e).context(format!(
+            "Failed locking instance file {}",
+            lock_path.display()
+        ))),
+    }
 }
 
 fn init_logging() {

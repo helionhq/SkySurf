@@ -957,6 +957,62 @@ fn confirmation_wraps_and_respects_monitor_width_bound() {
             hr.action
         );
     }
+
+    // Long confirmation constrained by monitor height must cap card height, expose scroll range,
+    // and keep Cancel/Allow hit regions inside the rendered surface.
+    let mut tall = sample_state(HudPhase::Confirming);
+    if let Some(c) = &mut tall.confirm {
+        c.summary = (0..40)
+            .map(|i| format!("arg{i}=\"C:\\Users\\demo\\report  final_{i}.txt\""))
+            .collect::<Vec<_>>()
+            .join(" ");
+    }
+    let out_top = r.render_hud_pill_with_bounds(&tall, 1.5, 520.0, 220.0, 0);
+    assert!(
+        out_top.logical_height <= 220,
+        "confirm HUD height {} must fit within 220",
+        out_top.logical_height
+    );
+    assert!(
+        out_top.max_confirm_scroll > 0,
+        "overflowing confirmation must report positive max_confirm_scroll"
+    );
+    let out_scrolled =
+        r.render_hud_pill_with_bounds(&tall, 1.5, 520.0, 220.0, out_top.max_confirm_scroll);
+    assert_ne!(
+        out_top.surface.bgra, out_scrolled.surface.bgra,
+        "scrolling confirmation must reveal later lines"
+    );
+    for hr in &out_scrolled.hit_regions {
+        assert!(
+            hr.rect.y + hr.rect.height <= out_scrolled.surface.height as f32 + 1.0,
+            "button hit region {:?} must remain visible within capped height",
+            hr.action
+        );
+    }
+
+    // Whitespace preservation in wrap_untruncated: double spaces stay intact on same row and
+    // render explicitly as `·` across a wrap boundary.
+    let te = crate::text::TextEngine::new();
+    let single = te.wrap_untruncated(
+        crate::text::FontKind::Regular,
+        14.0,
+        "report  final.txt",
+        400.0,
+    );
+    assert_eq!(single, vec!["report  final.txt"]);
+    let wrapped = te.wrap_untruncated(
+        crate::text::FontKind::Regular,
+        14.0,
+        "report  final.txt",
+        70.0,
+    );
+    assert!(wrapped.len() >= 2, "expected wrap: {wrapped:?}");
+    let joined = wrapped.join("");
+    assert!(
+        joined.contains("··"),
+        "wrapped double space must stay explicitly visible: {wrapped:?}"
+    );
 }
 
 #[test]

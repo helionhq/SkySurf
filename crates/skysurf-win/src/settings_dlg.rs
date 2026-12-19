@@ -1,11 +1,13 @@
 //! Native Win32 settings window (plain `CreateWindowExW` controls, no WebView).
 
-use crate::events::{QuickSettingsPatch, ShellEvent};
+use crate::events::{QuickSettingsBaseline, QuickSettingsPatch, ShellEvent};
 use crate::shell::Ui;
-use crate::util::{from_wide, wide};
+use crate::util::{from_wide, hwnd_from, hwnd_to_isize, wide};
+use parking_lot::Mutex;
 use skysurf_core::{AgentMode, BarPosition, Config, HotkeySpec, MODEL_PRESETS};
 use std::cell::RefCell;
 use std::path::PathBuf;
+use std::sync::Arc;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{BOOL, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
@@ -14,19 +16,21 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::UI::Controls::SetScrollInfo;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, BeginDeferWindowPos, CreateWindowExW, DefWindowProcW, DeferWindowPos,
     DestroyWindow, EndDeferWindowPos, EnumChildWindows, GetClientRect, GetCursorPos, GetParent,
-    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, LoadCursorW, MessageBoxW,
+    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, LoadCursorW, MessageBoxW, PostMessageW,
     RegisterClassExW, SendMessageW, SetForegroundWindow, ShowWindow, BM_GETCHECK, BM_SETCHECK,
     BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CBS_DROPDOWN, CBS_DROPDOWNLIST, CB_ADDSTRING,
     CB_GETCURSEL, CB_SETCURSEL, CS_HREDRAW, CS_VREDRAW, ES_AUTOHSCROLL, ES_PASSWORD, HMENU,
     IDC_ARROW, MB_ICONERROR, MB_ICONWARNING, MB_OK, SB_LINEDOWN, SB_LINEUP, SB_PAGEDOWN, SB_PAGEUP,
     SB_THUMBPOSITION, SB_THUMBTRACK, SB_VERT, SCROLLBAR_COMMAND, SCROLLINFO, SIF_PAGE, SIF_POS,
     SIF_RANGE, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_SHOW, WINDOW_EX_STYLE, WINDOW_STYLE,
-    WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLORSTATIC, WM_DESTROY, WM_MOUSEWHEEL, WM_SETFONT,
-    WM_VSCROLL, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE, WS_EX_CONTROLPARENT,
-    WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    WM_APP, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLORSTATIC, WM_DESTROY, WM_MOUSEWHEEL,
+    WM_SETFONT, WM_VSCROLL, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE,
+    WS_EX_CONTROLPARENT, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+    WS_VSCROLL,
 };
 
 pub const CLASS_NAME: PCWSTR = w!("SkysurfSettingsWindow");
@@ -34,6 +38,7 @@ pub const CLASS_NAME: PCWSTR = w!("SkysurfSettingsWindow");
 const ID_SAVE: u16 = 1; // IDOK: Enter triggers Save
 const ID_CANCEL: u16 = 2; // IDCANCEL: Esc closes
 const ID_SHOW_KEYS: u16 = 2101;
+const WM_APP_SETTINGS_RESULT: u32 = WM_APP + 51;
 const EM_SETPASSWORDCHAR: u32 = 0x00CC;
 const BST_CHECKED: usize = 1;
 const MASK_CHAR: usize = 0x25CF; // ●
@@ -64,6 +69,7 @@ struct Controls {
     bar: HWND,
     mode: HWND,
     show_keys: HWND,
+    save_btn: HWND,
 }
 
 struct SettingsState {
@@ -73,9 +79,11 @@ struct SettingsState {
     path: PathBuf,
     ctrls: Controls,
     events: tokio::sync::mpsc::UnboundedSender<ShellEvent>,
-    /// Index initially selected in the effort dropdown (used to preserve unrecognized values
-    /// unless the user explicitly chooses a different item).
+    /// Index initially selected in the effort dropdown. If the saved value was unrecognized,
+    /// a dedicated custom item is appended at index `EFFORTS.len()` so selecting `(provider default)`
+    /// at index `0` explicitly resets the setting to empty.
     initial_effort_idx: usize,
+    saving: bool,
     scroll_y: i32,
     scroll_max: i32,
     scroll_step: i32,
@@ -337,10 +345,19 @@ pub fn open(ui: &Ui, config: Config, path: PathBuf) {
         for (label_text, _) in EFFORTS {
             combo_add(effort, label_text);
         }
-        let ei = EFFORTS
+        let stored_effort = config.llm.reasoning_effort.trim();
+        let ei = match EFFORTS
             .iter()
-            .position(|(_, val)| val.eq_ignore_ascii_case(config.llm.reasoning_effort.trim()))
-            .unwrap_or(0);
+            .position(|(_, val)| val.eq_ignore_ascii_case(stored_effort))
+        {
+            Some(idx) => idx,
+            None => {
+                // Keep unrecognized stored values as a distinct dropdown item so users can
+                // preserve them on unrelated saves OR explicitly choose "(provider default)" to clear.
+                combo_add(effort, &format!("{stored_effort} (custom)"));
+                EFFORTS.len()
+            }
+        };
         send(effort, CB_SETCURSEL, ei, 0);
 
         let r = next_row();
@@ -492,7 +509,7 @@ pub fn open(ui: &Ui, config: Config, path: PathBuf) {
         let by = client_h - px(48);
         let btn_gap = px(10);
         let bw = px(110).min(((client_w - 2 * pad_x - btn_gap) / 2).max(px(72)));
-        child(
+        let save_btn = child(
             w!("BUTTON"),
             "Save",
             (BS_DEFPUSHBUTTON as u32) | WS_TABSTOP.0,
@@ -527,6 +544,7 @@ pub fn open(ui: &Ui, config: Config, path: PathBuf) {
             bar,
             mode,
             show_keys,
+            save_btn,
         };
         let mut scroll_max = 0;
         if needs_scroll {
@@ -552,6 +570,7 @@ pub fn open(ui: &Ui, config: Config, path: PathBuf) {
                 ctrls,
                 events: ui.shared.events.clone(),
                 initial_effort_idx: ei,
+                saving: false,
                 scroll_y: 0,
                 scroll_max,
                 scroll_step: row_h + gap,
@@ -583,7 +602,7 @@ fn error_box(hwnd: HWND, text: &str, warning: bool) {
 
 fn save(hwnd: HWND) {
     // Copy what we need out of the RefCell: MessageBoxW below re-enters the window procedure.
-    let Some((c, initial, initial_effort_idx, path, events)) = SETTINGS.with(|s| {
+    let Some((c, initial, initial_effort_idx, path, events, already_saving)) = SETTINGS.with(|s| {
         s.borrow().as_ref().map(|st| {
             (
                 st.ctrls,
@@ -591,11 +610,15 @@ fn save(hwnd: HWND) {
                 st.initial_effort_idx,
                 st.path.clone(),
                 st.events.clone(),
+                st.saving,
             )
         })
     }) else {
         return;
     };
+    if already_saving {
+        return;
+    }
 
     let voice_hk = get_text(c.voice_hotkey).trim().to_string();
     let text_hk = get_text(c.text_hotkey).trim().to_string();
@@ -686,8 +709,7 @@ fn save(hwnd: HWND) {
         cfg.providers.active_decision_id != initial.providers.active_decision_id;
 
     let mut patch = QuickSettingsPatch {
-        base_active_llm_id: initial.providers.active_llm_id.clone(),
-        base_active_decision_id: initial.providers.active_decision_id.clone(),
+        baseline: QuickSettingsBaseline::from_config(&initial),
         ..QuickSettingsPatch::default()
     };
 
@@ -817,12 +839,63 @@ fn save(hwnd: HWND) {
         return;
     }
 
-    // Emit the explicit patch to the coordinator so ALL config.toml writes happen through one
-    // serialized commit lock (eliminating multi-writer races with pairing/revocation/Control Center).
-    let _ = events.send(ShellEvent::QuickSettingsSubmitted(Box::new(patch)));
+    // Submit the explicit patch (with full field baselines and a commit reply channel) to the
+    // coordinator so ALL config.toml writes serialize under one commit lock. Keep the dialog open
+    // with the user's draft intact until the coordinator confirms the write succeeded or returns
+    // an error to show here.
+    let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+    patch.reply = Some(Arc::new(Mutex::new(Some(reply_tx))));
+    SETTINGS.with(|s| {
+        if let Some(st) = s.borrow_mut().as_mut() {
+            st.saving = true;
+        }
+    });
     unsafe {
-        let _ = DestroyWindow(hwnd);
+        let _ = EnableWindow(c.save_btn, false);
     }
+    if events
+        .send(ShellEvent::QuickSettingsSubmitted(Box::new(patch)))
+        .is_err()
+    {
+        SETTINGS.with(|s| {
+            if let Some(st) = s.borrow_mut().as_mut() {
+                st.saving = false;
+            }
+        });
+        unsafe {
+            let _ = EnableWindow(c.save_btn, true);
+        }
+        error_box(
+            hwnd,
+            "Skysurf coordinator is no longer running; settings could not be saved.",
+            false,
+        );
+        return;
+    }
+
+    let hwnd_raw = hwnd_to_isize(hwnd);
+    let _ = std::thread::Builder::new()
+        .name("skysurf-settings-reply".into())
+        .spawn(move || {
+            let res = reply_rx.recv().unwrap_or_else(|_| {
+                Err("Settings save was interrupted before confirmation.".to_string())
+            });
+            let boxed = Box::into_raw(Box::new(res));
+            let posted = unsafe {
+                PostMessageW(
+                    hwnd_from(hwnd_raw),
+                    WM_APP_SETTINGS_RESULT,
+                    WPARAM(0),
+                    LPARAM(boxed as isize),
+                )
+            };
+            if posted.is_err() {
+                // Dialog was closed before the reply arrived: reclaim the boxed result cleanly.
+                unsafe {
+                    let _ = Box::from_raw(boxed);
+                }
+            }
+        });
 }
 
 /// Moves EVERY direct child window of `parent` vertically by `delta` pixels (including controls
@@ -990,6 +1063,34 @@ unsafe extern "system" fn settings_wndproc(
             });
             if let Some(pos) = target {
                 scroll_to(hwnd, pos);
+            }
+            LRESULT(0)
+        }
+        WM_APP_SETTINGS_RESULT => {
+            let res = if lparam.0 != 0 {
+                *Box::from_raw(lparam.0 as *mut Result<(), String>)
+            } else {
+                Err("Unknown settings commit result.".to_string())
+            };
+            let save_btn = SETTINGS.with(|s| {
+                let mut borrow = s.borrow_mut();
+                if let Some(st) = borrow.as_mut() {
+                    st.saving = false;
+                    Some(st.ctrls.save_btn)
+                } else {
+                    None
+                }
+            });
+            if let Some(btn) = save_btn {
+                let _ = EnableWindow(btn, true);
+            }
+            match res {
+                Ok(()) => {
+                    let _ = DestroyWindow(hwnd);
+                }
+                Err(msg) => {
+                    error_box(hwnd, &msg, false);
+                }
             }
             LRESULT(0)
         }

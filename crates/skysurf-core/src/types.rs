@@ -132,8 +132,18 @@ pub struct ScreenFrame {
     pub image_width: u32,
     /// Encoded image height in pixels.
     pub image_height: u32,
-    /// Physical desktop rectangle represented by this capture.
+    /// Physical desktop rectangle represented by this capture (the cropped region when cropped,
+    /// or full monitor bounds for a full-screen capture).
     pub capture_bounds: Rect,
+    /// Full physical bounds of the actual source monitor from which this frame was captured
+    /// (preserved even when the returned image is cropped so UIA and input stay on the exact
+    /// monitor that produced the screenshot).
+    #[serde(default)]
+    pub monitor_bounds: Rect,
+    /// Display-layout epoch recorded when this frame was captured, used to reject stale
+    /// coordinate commits if a monitor change occurred concurrently.
+    #[serde(default)]
+    pub display_epoch: u64,
     /// Full virtual desktop bounds across all monitors (used for Win32 absolute coordinates).
     pub virtual_desktop: Rect,
     /// Perceptual grid signature (16x9 = 144 luma samples) for fast frame-diffing.

@@ -66,6 +66,9 @@ struct RunState {
     admitted_device_runs: Vec<AdmittedDeviceRun>,
     in_flight_actions: usize,
     pending_stop_restore: Option<(u64, bool)>,
+    /// Monotonic sequence bumped whenever in-flight action state or Stop transitions occur,
+    /// allowing clients to discard stale pre-Stop status/SSE samples.
+    action_state_seq: u64,
 }
 
 /// Immutable config + provider-client revision swapped atomically so a command never mixes
@@ -166,6 +169,22 @@ impl AgentEngine {
     /// True if a native OS action is still unwinding on the backend.
     pub fn has_in_flight_action(&self) -> bool {
         self.run_state.lock().in_flight_actions > 0
+    }
+
+    /// Atomically returns `(in_flight, action_state_seq)` so HTTP status/SSE snapshots can be
+    /// ordered strictly against `POST /api/v1/stop` responses.
+    pub fn action_state_snapshot(&self) -> (bool, u64) {
+        let rs = self.run_state.lock();
+        (rs.in_flight_actions > 0, rs.action_state_seq)
+    }
+
+    /// Atomically publishes `runtime_cfg` (with `device_id` removed) BEFORE acquiring `run_state`
+    /// to cancel all admitted/active runs for `device_id`. Combined with checking live device
+    /// membership under `run_state` during command admission, a revoked device can neither
+    /// continue an existing run nor admit a new one after revocation.
+    pub fn revoke_device(&self, device_id: &str, runtime_cfg: Config) -> bool {
+        self.update_config(runtime_cfg);
+        self.cancel_runs_for_device(device_id)
     }
 
     pub fn config_snapshot(&self) -> Config {
@@ -308,6 +327,7 @@ impl AgentEngine {
                 }
             }
             let in_flight = rs.in_flight_actions > 0;
+            rs.action_state_seq = rs.action_state_seq.wrapping_add(1);
             if in_flight {
                 rs.pending_stop_restore = Some((stopped_run_id, false));
             }
@@ -324,6 +344,7 @@ impl AgentEngine {
                     };
                     h.subtitle = None;
                 }
+                h.revision = h.revision.wrapping_add(1).max(1);
                 h.tick_ms = self.started_instant.elapsed().as_millis() as u64;
                 h.clone()
             };
@@ -342,11 +363,37 @@ impl AgentEngine {
     /// (with the `×` close button next to the mic). Does NOT hide/close the bar.
     /// Synchronized with native action admission so it can never report `stopped: true` while
     /// a newly admitted backend call is about to launch.
-    /// Returns `true` if a backend OS action is still unwinding asynchronously after cancellation.
-    pub fn interrupt_task(&self, keep_listening: bool) -> bool {
+    /// Returns `(still_in_flight, action_state_seq)`.
+    pub fn interrupt_task_with_seq(&self, keep_listening: bool) -> (bool, u64) {
+        self.interrupt_task_for_owner_with_seq(keep_listening, None)
+            .expect("local interrupt cannot fail device authorization")
+    }
+
+    /// Same as `interrupt_task_with_seq`, but when `owner_device_id` is `Some(dev_id)`, verifies
+    /// paired-device membership INSIDE `run_state` (linearized with `revoke_device`) before
+    /// interrupting the active run so a revoked device cannot interrupt successor work.
+    /// Returns `None` if `owner_device_id` has been revoked.
+    pub fn interrupt_task_for_owner_with_seq(
+        &self,
+        keep_listening: bool,
+        owner_device_id: Option<&str>,
+    ) -> Option<(bool, u64)> {
         info!(keep_listening, "Interrupting active task");
-        let (still_in_flight, hud_snap) = {
+        let (still_in_flight, seq, hud_snap) = {
             let mut rs = self.run_state.lock();
+            if let Some(dev_id) = owner_device_id {
+                let authorized = self
+                    .revision
+                    .read()
+                    .config
+                    .remote
+                    .paired_devices
+                    .iter()
+                    .any(|d| d.id == dev_id);
+                if !authorized {
+                    return None;
+                }
+            }
             let stopped_run = rs.active.take();
             let stopped_run_id = stopped_run.as_ref().map(|r| r.run_id).unwrap_or(0);
             if let Some(run) = stopped_run {
@@ -363,6 +410,8 @@ impl AgentEngine {
                 }
             }
             let in_flight = rs.in_flight_actions > 0;
+            rs.action_state_seq = rs.action_state_seq.wrapping_add(1);
+            let seq = rs.action_state_seq;
             if in_flight {
                 rs.pending_stop_restore = Some((stopped_run_id, keep_listening));
             } else {
@@ -385,21 +434,32 @@ impl AgentEngine {
                     h.headline = "Stopped".to_string();
                     h.subtitle = None;
                 }
+                h.revision = h.revision.wrapping_add(1).max(1);
                 h.tick_ms = self.started_instant.elapsed().as_millis() as u64;
                 h.clone()
             };
-            (in_flight, snap)
+            (in_flight, seq, snap)
         };
         self.backend.hide_agent_cursor();
         self.backend.update_hud(hud_snap);
-        still_in_flight
+        Some((still_in_flight, seq))
+    }
+
+    pub fn interrupt_task(&self, keep_listening: bool) -> bool {
+        self.interrupt_task_with_seq(keep_listening).0
     }
 
     /// Immediately cancels any active task, denies pending confirmations, hides the visual cursor,
     /// and leaves the bar open in idle state (showing the close `×` button).
     /// Returns `true` if an in-flight native action is still unwinding after cancellation.
     pub fn emergency_stop(&self) -> bool {
-        self.interrupt_task(false)
+        self.interrupt_task_with_seq(false).0
+    }
+
+    /// Same as `emergency_stop`, also checking optional paired-device membership atomically
+    /// under `run_state` and returning `Some((in_flight, action_state_seq))`, or `None` if revoked.
+    pub fn emergency_stop_for_owner(&self, owner_device_id: Option<&str>) -> Option<(bool, u64)> {
+        self.interrupt_task_for_owner_with_seq(false, owner_device_id)
     }
 
     /// Shows the HUD bar in Listening state ready for real-time voice capture.
@@ -527,33 +587,33 @@ impl AgentEngine {
                 }
 
                 // Check for vocal confirmation when a safety prompt is open
+                // When a safety confirmation prompt is on screen, allow spoken denial/cancellation
+                // (fail-closed) but NEVER approve via delayed speech, so a finalized utterance from
+                // an earlier turn cannot approve a displaced confirmation prompt. Explicit click on
+                // the visible Allow button (bound to prompt_id + click timestamp) is required.
                 if self.is_confirming() {
                     let lower = clean.to_ascii_lowercase();
                     if matches!(
-                        lower.trim_end_matches(['.', '!']),
-                        "yes" | "allow" | "confirm" | "proceed" | "go ahead" | "do it"
-                    ) {
-                        self.resolve_confirmation(true);
-                        return None;
-                    }
-                    if matches!(
-                        lower.trim_end_matches(['.', '!']),
+                        lower.trim_end_matches(['.', '!', '?', ',']),
                         "no" | "cancel" | "stop" | "deny" | "abort" | "don't"
+                    ) || matches!(
+                        crate::fast_path::try_match_fast_path(clean),
+                        Some(crate::fast_path::FastPathMatch::Cancel)
                     ) {
                         self.resolve_confirmation(false);
-                        return None;
                     }
+                    return None;
                 }
 
-                // If already executing a task and barge-in is active, queue as live redirect!
+                // If already executing a task and barge-in is active, use the exact same
+                // cancellation parser as the fast path before queuing a live redirect!
                 let barge_in = self.revision.read().config.voice.barge_in;
                 let should_stop = {
                     let rs = self.run_state.lock();
                     if let Some(run) = rs.active.as_ref() {
-                        let lower = clean.to_ascii_lowercase();
                         if matches!(
-                            lower.as_str(),
-                            "stop" | "cancel" | "abort" | "stop." | "cancel."
+                            crate::fast_path::try_match_fast_path(clean),
+                            Some(crate::fast_path::FastPathMatch::Cancel)
                         ) {
                             true
                         } else if barge_in {
@@ -811,12 +871,23 @@ impl AgentEngine {
         let resume_notify = Arc::new(Notify::new());
         let barge_in_queue = Arc::new(Mutex::new(Vec::<String>::new()));
 
-        // Atomically replace any prior run, cancel it, and deny ONLY the displaced run's own
-        // pending confirmation (never an unrelated replacement run's prompt) under fixed lock order.
+        // Atomically verify paired-device membership (ordered strictly with `revoke_device`),
+        // replace any prior run, cancel it, and deny ONLY the displaced run's own pending
+        // confirmation under fixed lock order: `run_state` -> `pending_confirm` -> `hud`.
         {
             let mut rs = self.run_state.lock();
-            rs.pending_stop_restore = None;
             if let Some(ref dev_id) = owner_device_id {
+                let authorized = self
+                    .revision
+                    .read()
+                    .config
+                    .remote
+                    .paired_devices
+                    .iter()
+                    .any(|d| d.id == *dev_id);
+                if !authorized {
+                    return Err(anyhow!("Device access revoked"));
+                }
                 rs.admitted_device_runs.push(AdmittedDeviceRun {
                     run_id,
                     device_id: dev_id.clone(),
@@ -825,6 +896,7 @@ impl AgentEngine {
                     resume_notify: resume_notify.clone(),
                 });
             }
+            rs.pending_stop_restore = None;
             let replaced_prev = rs.active.replace(ActiveRun {
                 run_id,
                 owner_device_id: owner_device_id.clone(),
@@ -1273,7 +1345,7 @@ impl AgentEngine {
         let system_prompt = build_system_prompt(effective_mode, cfg.safety.allow_shell_tool);
         let mut session = AgentSession::new(system_prompt);
 
-        let initial_snapshot = self
+        let (initial_snapshot, _) = self
             .capture_desktop_snapshot(
                 cfg,
                 initial_needs_screenshot,
@@ -1282,7 +1354,8 @@ impl AgentEngine {
                 &cancel,
             )
             .await;
-        let mut last_frame = initial_snapshot.frame.clone();
+        let mut settle_prev_frame = initial_snapshot.frame.clone();
+        let mut safety_frame = initial_snapshot.frame.clone();
         let mut last_ui_elements: Vec<UiElement> = initial_snapshot.ui_elements.clone();
         let mut last_active_window: Option<WindowInfo> = initial_snapshot.active_window.clone();
         session.push_initial_turn(utterance, &initial_snapshot);
@@ -1400,9 +1473,10 @@ impl AgentEngine {
             let mut need_refresh_screen = false;
             let mut last_action_summary = String::new();
             let mut redirected_mid_batch = false;
-            // Defer any `read_screen` user observation message until EVERY tool_call in this
-            // assistant turn has received its tool result (OpenAI tool-call protocol invariant).
-            let mut pending_read_screen_obs: Option<(DesktopSnapshot, Option<String>)> = None;
+            // Retain EVERY explicit `read_screen` observation in call order and deliver them
+            // after all tool results in this assistant turn (OpenAI tool-call protocol invariant).
+            let mut pending_read_screen_obs: Vec<(DesktopSnapshot, Option<String>)> = Vec::new();
+            const MAX_EXPLICIT_READS_PER_BATCH: usize = crate::session::MAX_ACTIVE_SCREENSHOTS;
 
             // Execute all parallel tool calls from this turn sequentially with live HUD telemetry
             for (tc_idx, tc) in response.tool_calls.iter().enumerate() {
@@ -1572,17 +1646,42 @@ impl AgentEngine {
                 });
 
                 // Handle `read_screen` directly so tool success/failure matches actual capture result.
-                // Defer injecting the user screenshot observation until AFTER every tool result in
-                // this assistant turn has been pushed.
+                // Retain each successful explicit read in call order and defer injecting user
+                // observation images until AFTER every tool result in this assistant turn.
                 if let AgentAction::ReadScreen { region } = &action {
+                    if pending_read_screen_obs.len() >= MAX_EXPLICIT_READS_PER_BATCH {
+                        self.set_hud(|h| {
+                            if let Some(badge) = &mut h.active_tool {
+                                badge.elapsed_ms = Some(0);
+                                badge.ok = Some(false);
+                            }
+                            h.task_elapsed_ms = task_started.elapsed().as_millis() as u64;
+                        });
+                        session.push_tool_result(
+                            &tc.id,
+                            &tc.name,
+                            json!({
+                                "ok": false,
+                                "error": format!(
+                                    "Screen read omitted: per-batch image budget ({MAX_EXPLICIT_READS_PER_BATCH}) reached; request this region in the next turn."
+                                )
+                            })
+                            .to_string(),
+                        );
+                        continue;
+                    }
                     let cap_started = Instant::now();
-                    let snap = self
+                    let (snap, actual_region) = self
                         .capture_desktop_snapshot(cfg, true, true, *region, &cancel)
                         .await;
                     let cap_ms = cap_started.elapsed().as_millis() as u64;
                     steps_taken += 1;
                     if snap.frame.is_some() {
-                        last_frame = snap.frame.clone();
+                        settle_prev_frame = snap.frame.clone();
+                        // Only full-screen captures represent the full target window for safety review.
+                        if region.is_none() {
+                            safety_frame = snap.frame.clone();
+                        }
                         last_ui_elements = snap.ui_elements.clone();
                         last_active_window = snap.active_window.clone();
                         self.set_hud(|h| {
@@ -1602,12 +1701,12 @@ impl AgentEngine {
                             })
                             .to_string(),
                         );
-                        let note = region.map(|[rx, ry, rw, rh]| {
+                        let note = actual_region.map(|[rx, ry, rw, rh]| {
                             format!(
                                 "Zoomed crop of screen region x={rx:.0}, y={ry:.0}, w={rw:.0}, h={rh:.0} (all action and annotation coordinates remain on the 0..1000 full-monitor grid):"
                             )
                         });
-                        pending_read_screen_obs = Some((snap, note));
+                        pending_read_screen_obs.push((snap, note));
                     } else {
                         self.set_hud(|h| {
                             if let Some(badge) = &mut h.active_tool {
@@ -1621,7 +1720,7 @@ impl AgentEngine {
                             &tc.name,
                             json!({
                                 "ok": false,
-                                "error": "Screen capture failed; image unavailable.",
+                                "error": "Screen capture failed or display geometry changed before commit; image unavailable.",
                                 "elapsed_ms": cap_ms
                             })
                             .to_string(),
@@ -1632,7 +1731,24 @@ impl AgentEngine {
 
                 // Safety checkpoint gate (Drive mode only, cancellation-aware)
                 if effective_mode == AgentMode::Drive {
-                    let shot_b64 = last_frame.as_ref().map(ScreenFrame::to_base64);
+                    // If a previous action in this batch changed window/desktop state and
+                    // invalidated `safety_frame`, refresh the screenshot before visual review
+                    // (otherwise unverified clicks fail closed to confirmation).
+                    if safety_frame.is_none()
+                        && cfg.safety.require_confirm_high_risk
+                        && cfg.decision.safety_gate_enabled
+                        && subq.is_some()
+                        && action.mutates_desktop()
+                    {
+                        let (fresh, _) = self
+                            .capture_desktop_snapshot(cfg, true, false, None, &cancel)
+                            .await;
+                        if fresh.frame.is_some() {
+                            safety_frame = fresh.frame;
+                            last_active_window = fresh.active_window;
+                        }
+                    }
+                    let shot_b64 = safety_frame.as_ref().map(ScreenFrame::to_base64);
                     let verdict = tokio::select! {
                         _ = cancel.cancelled() => {
                             return Ok(TaskResult {
@@ -1704,8 +1820,9 @@ impl AgentEngine {
                 steps_taken += 1;
 
                 // If the action can change desktop layout or focus, invalidate cached UIA
-                // targets immediately so a later click in the same batch cannot rely on stale
-                // UIA evidence from the previous window.
+                // targets AND the safety-review screenshot immediately so a later click in the
+                // same batch cannot rely on stale UIA or visual evidence from the previous window
+                // (while keeping `settle_prev_frame` intact for the post-action settle check).
                 if action.mutates_desktop()
                     || matches!(
                         action,
@@ -1717,6 +1834,7 @@ impl AgentEngine {
                     )
                 {
                     last_ui_elements.clear();
+                    safety_frame = None;
                     last_active_window = self.backend.active_window();
                 }
 
@@ -1808,7 +1926,8 @@ impl AgentEngine {
                 });
             }
 
-            // Refresh screen after mutating actions (with brief UI settle check)
+            // Refresh screen after mutating actions (with brief UI settle check) while keeping
+            // any explicit `read_screen` captures from this batch intact in call order.
             if need_refresh_screen || redirected_mid_batch {
                 if effective_mode == AgentMode::Drive {
                     tokio::select! {
@@ -1825,13 +1944,13 @@ impl AgentEngine {
                         _ = tokio::time::sleep(Duration::from_millis(120)) => {}
                     }
                 }
-                let mut snap = self
+                let (mut snap, _) = self
                     .capture_desktop_snapshot(cfg, true, true, None, &cancel)
                     .await;
 
                 // If screen hasn't visibly settled yet after an action in Drive mode, give it one brief 250ms retry
                 if effective_mode == AgentMode::Drive && !cancel.is_cancelled() {
-                    if let (Some(prev), Some(curr)) = (&last_frame, &snap.frame) {
+                    if let (Some(prev), Some(curr)) = (&settle_prev_frame, &snap.frame) {
                         if signature_diff(&prev.luma_signature, &curr.luma_signature) < 0.004 {
                             tokio::select! {
                                 _ = cancel.cancelled() => {
@@ -1846,15 +1965,17 @@ impl AgentEngine {
                                 }
                                 _ = tokio::time::sleep(Duration::from_millis(250)) => {}
                             }
-                            snap = self
+                            let (retry_snap, _) = self
                                 .capture_desktop_snapshot(cfg, true, true, None, &cancel)
                                 .await;
+                            snap = retry_snap;
                         }
                     }
                 }
 
                 // Optional fast SubQ Snap 1.3 visual completion verifier (saves a full LLM round-trip!)
                 // Cancellation-aware and checks the CURRENT revised goal after any voice redirect.
+                let mut late_redirects_during_verify: Vec<String> = Vec::new();
                 if !redirected_mid_batch
                     && !cancel.is_cancelled()
                     && cfg.decision.verify_completion
@@ -1886,30 +2007,41 @@ impl AgentEngine {
                                 elapsed_ms: task_started.elapsed().as_millis() as u64,
                             });
                         }
-                        if let Ok((done, prob, ms)) = verified {
-                            debug!(done, prob, ms, "SubQ completion verification");
-                            if done && prob >= 0.88 {
-                                return Ok(TaskResult {
-                                    completed: true,
-                                    cancelled: false,
-                                    summary: format!("Done: {last_action_summary}"),
-                                    steps_taken,
-                                    tier_used: format!("{model_used} + SubQ"),
-                                    elapsed_ms: task_started.elapsed().as_millis() as u64,
-                                });
+                        // Discard a positive verdict if the user redirected while awaiting SubQ.
+                        late_redirects_during_verify = barge_in_queue.lock().drain(..).collect();
+                        if late_redirects_during_verify.is_empty() {
+                            if let Ok((done, prob, ms)) = verified {
+                                debug!(done, prob, ms, "SubQ completion verification");
+                                if done && prob >= 0.88 {
+                                    return Ok(TaskResult {
+                                        completed: true,
+                                        cancelled: false,
+                                        summary: format!("Done: {last_action_summary}"),
+                                        steps_taken,
+                                        tier_used: format!("{model_used} + SubQ"),
+                                        elapsed_ms: task_started.elapsed().as_millis() as u64,
+                                    });
+                                }
                             }
                         }
                     }
                 }
 
-                last_frame = snap.frame.clone();
+                settle_prev_frame = snap.frame.clone();
+                safety_frame = snap.frame.clone();
                 last_ui_elements = snap.ui_elements.clone();
                 last_active_window = snap.active_window.clone();
-                session.push_screen_observation(&snap, None);
-            } else if let Some((snap, note)) = pending_read_screen_obs {
-                // All tool results for this assistant turn have been pushed; now attach the
-                // deferred `read_screen` visual observation as a trailing user message.
-                session.push_screen_observation(&snap, note.as_deref());
+                // Preserve any explicit `read_screen` crops from this batch before the automatic refresh.
+                pending_read_screen_obs.push((snap, None));
+                session.push_screen_observations(&pending_read_screen_obs);
+                for r in late_redirects_during_verify {
+                    current_goal = format!("{current_goal} (updated: {r})");
+                    session.inject_user_barge_in(&r);
+                }
+            } else if !pending_read_screen_obs.is_empty() {
+                // All tool results for this assistant turn have been pushed; now attach every
+                // deferred `read_screen` visual observation in call order as a trailing user message.
+                session.push_screen_observations(&pending_read_screen_obs);
             }
         }
 
@@ -1930,59 +2062,126 @@ impl AgentEngine {
         capture_ui_tree: bool,
         region: Option<[f32; 4]>,
         cancel: &CancellationToken,
-    ) -> DesktopSnapshot {
-        let monitor = self.backend.active_monitor();
+    ) -> (DesktopSnapshot, Option<[f32; 4]>) {
+        let mut monitor = self.backend.active_monitor();
         let active_window = self.backend.active_window();
         let open_windows = self.backend.list_windows();
         let expected_hwnd = active_window.as_ref().map(|w| w.hwnd);
 
         if cancel.is_cancelled() {
-            return DesktopSnapshot {
-                active_window,
-                open_windows,
-                monitor,
-                frame: None,
-                ui_elements: Vec::new(),
-            };
+            return (
+                DesktopSnapshot {
+                    active_window,
+                    open_windows,
+                    monitor,
+                    frame: None,
+                    ui_elements: Vec::new(),
+                },
+                region,
+            );
         }
 
+        let mut committed_monitor_bounds = monitor.bounds;
         let frame = if capture_image {
-            match self
-                .backend
-                .capture_screen(
-                    cfg.llm.screenshot_max_dim,
-                    cfg.llm.screenshot_jpeg_quality,
-                    region,
-                )
-                .await
-            {
-                Ok(f) => {
-                    // Input mapping ALWAYS stays on the 0..1000 full-monitor grid even when
-                    // `read_screen` returns a zoomed crop, matching the tool schema contract.
-                    if !cancel.is_cancelled() {
-                        self.backend.commit_capture_bounds(monitor.bounds);
+            let mut accepted: Option<ScreenFrame> = None;
+            // Retry once if a concurrent display layout change rejected the coordinate commit.
+            for attempt in 0..2 {
+                if cancel.is_cancelled() {
+                    break;
+                }
+                match self
+                    .backend
+                    .capture_screen(
+                        cfg.llm.screenshot_max_dim,
+                        cfg.llm.screenshot_jpeg_quality,
+                        region,
+                    )
+                    .await
+                {
+                    Ok(f) => {
+                        let source_mon =
+                            if f.monitor_bounds.width > 0 && f.monitor_bounds.height > 0 {
+                                f.monitor_bounds
+                            } else {
+                                monitor.bounds
+                            };
+                        if cancel.is_cancelled() {
+                            break;
+                        }
+                        // Commit the accepted frame's ACTUAL source monitor full bounds (so a
+                        // focus change between lookups never maps monitor B clicks onto monitor A)
+                        // while atomically verifying the display epoch.
+                        if self
+                            .backend
+                            .commit_capture_bounds_for_epoch(source_mon, f.display_epoch)
+                        {
+                            committed_monitor_bounds = source_mon;
+                            monitor.bounds = source_mon;
+                            accepted = Some(f);
+                            break;
+                        }
+                        warn!(
+                            attempt,
+                            "Discarded screenshot whose coordinate context was rejected by display change"
+                        );
                     }
-                    Some(f)
+                    Err(err) => {
+                        warn!(error = %err, "Screen capture failed");
+                        break;
+                    }
                 }
-                Err(err) => {
-                    warn!(error = %err, "Screen capture failed");
-                    None
+            }
+            accepted
+        } else {
+            None
+        };
+
+        // Derive the actual normalized crop bounds from the returned frame's physical
+        // `capture_bounds` vs `committed_monitor_bounds` (so crops expanded/shifted by minimum
+        // pixel clamping match both the UI tree filter and the observation note).
+        let actual_region = if region.is_some() {
+            if let Some(f) = &frame {
+                if committed_monitor_bounds.width > 0
+                    && committed_monitor_bounds.height > 0
+                    && f.capture_bounds != committed_monitor_bounds
+                {
+                    let rx = ((f.capture_bounds.x - committed_monitor_bounds.x) as f32
+                        / committed_monitor_bounds.width as f32
+                        * 1000.0)
+                        .clamp(0.0, 1000.0);
+                    let ry = ((f.capture_bounds.y - committed_monitor_bounds.y) as f32
+                        / committed_monitor_bounds.height as f32
+                        * 1000.0)
+                        .clamp(0.0, 1000.0);
+                    let rw = (f.capture_bounds.width as f32
+                        / committed_monitor_bounds.width as f32
+                        * 1000.0)
+                        .clamp(0.0, 1000.0 - rx);
+                    let rh = (f.capture_bounds.height as f32
+                        / committed_monitor_bounds.height as f32
+                        * 1000.0)
+                        .clamp(0.0, 1000.0 - ry);
+                    Some([rx, ry, rw, rh])
+                } else {
+                    region
                 }
+            } else {
+                region
             }
         } else {
             None
         };
 
-        // Always normalize UI elements on the 0..1000 full-monitor grid, scoping to `region`
-        // when a zoomed crop was requested.
+        // Always normalize UI elements on the 0..1000 full-monitor grid of the ACTUAL screenshot
+        // monitor, scoping to `actual_region` when a zoomed crop was returned.
         let mut ui_elements = if capture_ui_tree && !cancel.is_cancelled() {
             self.backend
-                .capture_ui_elements(monitor.bounds, expected_hwnd)
+                .capture_ui_elements(committed_monitor_bounds, expected_hwnd)
                 .await
         } else {
             Vec::new()
         };
-        if let Some([rx, ry, rw, rh]) = region {
+        if let Some([rx, ry, rw, rh]) = actual_region {
             let rx2 = rx + rw;
             let ry2 = ry + rh;
             ui_elements.retain(|el| {
@@ -1994,13 +2193,16 @@ impl AgentEngine {
             });
         }
 
-        DesktopSnapshot {
-            active_window,
-            open_windows,
-            monitor,
-            frame,
-            ui_elements,
-        }
+        (
+            DesktopSnapshot {
+                active_window,
+                open_windows,
+                monitor,
+                frame,
+                ui_elements,
+            },
+            actual_region,
+        )
     }
 
     async fn request_user_confirmation(
@@ -2047,6 +2249,7 @@ impl AgentEngine {
                 reason: reason.to_string(),
                 risk,
             });
+            h.revision = h.revision.wrapping_add(1).max(1);
             h.tick_ms = self.started_instant.elapsed().as_millis() as u64;
             h.clone()
         };
@@ -2072,6 +2275,7 @@ impl AgentEngine {
                 if decision && rs.active.as_ref().map(|r| r.run_id) == Some(run_id) {
                     h.phase = HudPhase::Acting;
                 }
+                h.revision = h.revision.wrapping_add(1).max(1);
                 h.tick_ms = self.started_instant.elapsed().as_millis() as u64;
                 Some(h.clone())
             } else {
@@ -2105,6 +2309,7 @@ impl AgentEngine {
                 return ActionOutcome::failure("Action cancelled before dispatch", 0);
             }
             rs.in_flight_actions += 1;
+            rs.action_state_seq = rs.action_state_seq.wrapping_add(1);
         }
         struct InFlightGuard<'a> {
             engine: &'a AgentEngine,
@@ -2114,6 +2319,7 @@ impl AgentEngine {
                 let hud_snap = {
                     let mut rs = self.engine.run_state.lock();
                     rs.in_flight_actions = rs.in_flight_actions.saturating_sub(1);
+                    rs.action_state_seq = rs.action_state_seq.wrapping_add(1);
                     if rs.in_flight_actions == 0 && rs.active.is_none() {
                         if let Some((_, keep_listening)) = rs.pending_stop_restore.take() {
                             let mut h = self.engine.hud.lock();
@@ -2128,6 +2334,7 @@ impl AgentEngine {
                                     h.headline = "Stopped".to_string();
                                 }
                                 h.subtitle = None;
+                                h.revision = h.revision.wrapping_add(1).max(1);
                                 h.tick_ms =
                                     self.engine.started_instant.elapsed().as_millis() as u64;
                                 Some(h.clone())
@@ -2235,7 +2442,11 @@ impl AgentEngine {
             },
 
             AgentAction::OpenApp { name_or_path, args } => {
-                if !cfg.safety.allow_shell_tool && is_shell_interpreter_app(name_or_path) {
+                // Always enforce the current live shell permission at dispatch time so turning
+                // shell execution off while awaiting confirmation blocks the launch immediately.
+                if !self.revision.read().config.safety.allow_shell_tool
+                    && is_shell_interpreter_app(name_or_path)
+                {
                     return ActionOutcome::failure(
                         "Shell/interpreter launch is disabled in config",
                         elapsed(),
@@ -2387,6 +2598,7 @@ impl AgentEngine {
         let snapshot = {
             let mut h = self.hud.lock();
             f(&mut h);
+            h.revision = h.revision.wrapping_add(1).max(1);
             h.tick_ms = self.started_instant.elapsed().as_millis() as u64;
             h.clone()
         };
@@ -2396,6 +2608,7 @@ impl AgentEngine {
     fn push_hud(&self) {
         let snapshot = {
             let mut h = self.hud.lock();
+            h.revision = h.revision.wrapping_add(1).max(1);
             h.tick_ms = self.started_instant.elapsed().as_millis() as u64;
             h.clone()
         };

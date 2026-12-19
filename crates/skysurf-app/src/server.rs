@@ -41,8 +41,16 @@ const APP_HTML: &str = include_str!("../ui/index.html");
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_BODY_BYTES: usize = 512 * 1024;
 const PAIR_CODE_TTL_MS: u64 = 5 * 60 * 1000;
+const SSE_TOKEN_TTL_MS: u64 = 120 * 1000;
+const MAX_SSE_TOKENS: usize = 64;
 const MAX_PAIR_FAILURES: u32 = 5;
 const MAX_HISTORY_ITEMS: usize = 30;
+
+#[derive(Debug, Clone)]
+struct SseTokenRecord {
+    principal: AuthPrincipal,
+    expires_at_ms: u64,
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct HistoryEntry {
@@ -96,6 +104,9 @@ pub struct ControlState {
     pending_pair: Mutex<Option<PendingPair>>,
     /// Device IDs revoked in memory whose disk persistence failed and can be retried.
     pending_disk_revocations: Mutex<HashSet<String>>,
+    /// Short-lived stream-only tokens scoped strictly to `GET /api/v1/events` so full-authority
+    /// bearer tokens never appear in EventSource URLs.
+    sse_tokens: Mutex<HashMap<String, SseTokenRecord>>,
     device_last_seen: Mutex<HashMap<String, u64>>,
     bind_addr: Mutex<SocketAddr>,
     running_listener: Mutex<Option<RunningListenerState>>,
@@ -122,6 +133,7 @@ impl ControlState {
             history_rev: AtomicU64::new(0),
             pending_pair: Mutex::new(None),
             pending_disk_revocations: Mutex::new(HashSet::new()),
+            sse_tokens: Mutex::new(HashMap::new()),
             device_last_seen: Mutex::new(HashMap::new()),
             bind_addr: Mutex::new(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)),
             running_listener: Mutex::new(None),
@@ -268,26 +280,24 @@ impl HttpRequest {
             .map(|(_, v)| v.as_str())
     }
 
-    fn bearer_token(&self, allow_query_token: bool) -> Option<&str> {
-        if let Some(auth) = self.header("authorization") {
-            if let Some(tok) = auth
-                .strip_prefix("Bearer ")
-                .or_else(|| auth.strip_prefix("bearer "))
-            {
-                let trimmed = tok.trim();
-                if !trimmed.is_empty() {
-                    return Some(trimmed);
-                }
-            }
+    fn bearer_token(&self) -> Option<&str> {
+        let auth = self.header("authorization")?;
+        let tok = auth
+            .strip_prefix("Bearer ")
+            .or_else(|| auth.strip_prefix("bearer "))?;
+        let trimmed = tok.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed)
         }
-        // EventSource (SSE) cannot set custom Authorization headers; accept `?token=` ONLY on
-        // the SSE route (`GET /api/v1/events`) so query-string credentials never grant general API access.
-        if allow_query_token {
-            for pair in self.query.split('&') {
-                if let Some((k, v)) = pair.split_once('=') {
-                    if k == "token" && !v.is_empty() {
-                        return Some(v);
-                    }
+    }
+
+    fn query_param(&self, key: &str) -> Option<&str> {
+        for pair in self.query.split('&') {
+            if let Some((k, v)) = pair.split_once('=') {
+                if k == key && !v.is_empty() {
+                    return Some(v);
                 }
             }
         }
@@ -440,7 +450,24 @@ async fn handle_connection(
         return handle_pair_exchange(&mut stream, &req, &state).await;
     }
 
-    // Authenticate every other /api/v1/* endpoint
+    // Live SSE event stream: accepts either a normal Authorization: Bearer header OR a
+    // short-lived stream-only token minted via `POST /api/v1/events/token` (never a full-authority
+    // bearer credential in the query string).
+    if req.method == "GET" && req.path == "/api/v1/events" {
+        let principal = authenticate(&req, peer, &state)
+            .or_else(|| authenticate_sse_query_token(&req, peer, &state));
+        let Some(principal) = principal else {
+            return write_json(
+                &mut stream,
+                401,
+                &json!({"error": "Unauthorized. Provide a valid stream token or Bearer header."}),
+            )
+            .await;
+        };
+        return handle_sse(&mut stream, &state, &principal).await;
+    }
+
+    // Authenticate every other /api/v1/* endpoint strictly via Authorization: Bearer header.
     let principal = match authenticate(&req, peer, &state) {
         Some(p) => p,
         None => {
@@ -453,29 +480,38 @@ async fn handle_connection(
         }
     };
 
-    // Live SSE event stream
-    if req.method == "GET" && req.path == "/api/v1/events" {
-        return handle_sse(&mut stream, &state, &principal).await;
-    }
-
     match (req.method.as_str(), req.path.as_str()) {
+        ("POST", "/api/v1/events/token") => {
+            handle_mint_sse_token(&mut stream, &state, &principal).await
+        }
         ("GET", "/api/v1/status") => handle_status(&mut stream, &state).await,
         ("POST", "/api/v1/commands") => {
             handle_run_command(&mut stream, &req, &state, &principal).await
         }
         ("POST", "/api/v1/stop") => {
-            let in_flight = state.engine.emergency_stop();
-            write_json(
-                &mut stream,
-                200,
-                &json!({
-                    "ok": true,
-                    "cancellation_requested": true,
-                    "stopped": !in_flight,
-                    "in_flight": in_flight,
-                }),
-            )
-            .await
+            let owner_device_id = match &principal {
+                AuthPrincipal::LocalAdmin => None,
+                AuthPrincipal::PairedDevice { id, .. } => Some(id.as_str()),
+            };
+            match state.engine.emergency_stop_for_owner(owner_device_id) {
+                Some((in_flight, action_seq)) => {
+                    write_json(
+                        &mut stream,
+                        200,
+                        &json!({
+                            "ok": true,
+                            "cancellation_requested": true,
+                            "stopped": !in_flight,
+                            "in_flight": in_flight,
+                            "action_seq": action_seq,
+                        }),
+                    )
+                    .await
+                }
+                None => {
+                    write_json(&mut stream, 401, &json!({"error": "Device access revoked"})).await
+                }
+            }
         }
         // Admin-only routes (local App UI session token required)
         ("GET", "/api/v1/config") => {
@@ -554,8 +590,7 @@ fn authenticate(
     peer: SocketAddr,
     state: &ControlState,
 ) -> Option<AuthPrincipal> {
-    let allow_query_token = req.method == "GET" && req.path == "/api/v1/events";
-    let token = req.bearer_token(allow_query_token)?;
+    let token = req.bearer_token()?;
     if peer.ip().is_loopback() && constant_time_eq(token.as_bytes(), state.local_token.as_bytes()) {
         return Some(AuthPrincipal::LocalAdmin);
     }
@@ -574,6 +609,71 @@ fn authenticate(
         }
     }
     None
+}
+
+fn authenticate_sse_query_token(
+    req: &HttpRequest,
+    peer: SocketAddr,
+    state: &ControlState,
+) -> Option<AuthPrincipal> {
+    let token = req.query_param("token")?;
+    let now = now_epoch_ms();
+    let hashed = sha256_hex(token);
+    let principal = {
+        let mut tokens = state.sse_tokens.lock();
+        tokens.retain(|_, rec| now <= rec.expires_at_ms);
+        tokens.get(&hashed).map(|rec| rec.principal.clone())?
+    };
+    if principal == AuthPrincipal::LocalAdmin && !peer.ip().is_loopback() {
+        return None;
+    }
+    if !is_principal_authorized(&principal, state) {
+        return None;
+    }
+    Some(principal)
+}
+
+async fn handle_mint_sse_token(
+    stream: &mut TcpStream,
+    state: &ControlState,
+    principal: &AuthPrincipal,
+) -> Result<()> {
+    if !is_principal_authorized(principal, state) {
+        return write_json(stream, 401, &json!({"error": "Device access revoked"})).await;
+    }
+    let raw_token = generate_bearer_token("sksse_");
+    let hashed = sha256_hex(&raw_token);
+    let now = now_epoch_ms();
+    let expires_at_ms = now + SSE_TOKEN_TTL_MS;
+    {
+        let mut tokens = state.sse_tokens.lock();
+        tokens.retain(|_, rec| now <= rec.expires_at_ms);
+        if tokens.len() >= MAX_SSE_TOKENS {
+            if let Some(oldest_key) = tokens
+                .iter()
+                .min_by_key(|(_, rec)| rec.expires_at_ms)
+                .map(|(k, _)| k.clone())
+            {
+                tokens.remove(&oldest_key);
+            }
+        }
+        tokens.insert(
+            hashed,
+            SseTokenRecord {
+                principal: principal.clone(),
+                expires_at_ms,
+            },
+        );
+    }
+    write_json(
+        stream,
+        200,
+        &json!({
+            "token": raw_token,
+            "expires_at_ms": expires_at_ms,
+        }),
+    )
+    .await
 }
 
 fn is_principal_authorized(principal: &AuthPrincipal, state: &ControlState) -> bool {
@@ -610,6 +710,7 @@ async fn handle_status(stream: &mut TcpStream, state: &ControlState) -> Result<(
             .unwrap_or_else(|| cfg.decision.model.clone())
     };
     let addr = state.bound_addr();
+    let (in_flight, action_seq) = state.engine.action_state_snapshot();
     let body = json!({
         "version": env!("CARGO_PKG_VERSION"),
         "device_id": cfg.remote.device_id,
@@ -617,7 +718,8 @@ async fn handle_status(stream: &mut TcpStream, state: &ControlState) -> Result<(
         "mode": cfg.general.mode,
         "bar_position": cfg.hud.bar_position,
         "busy": state.engine.is_busy(),
-        "in_flight": state.engine.has_in_flight_action(),
+        "in_flight": in_flight,
+        "action_seq": action_seq,
         "hud": {
             "phase": hud.phase,
             "headline": hud.headline,
@@ -769,10 +871,17 @@ async fn handle_put_config(
         incoming.remote.device_id = current.remote.device_id.clone();
     }
     incoming.voice.dictionary = sanitize_keyterms(&incoming.voice.dictionary);
-    // If the user explicitly enabled SubQ while a legacy/local_only profile was selected,
-    // switch to a usable SubQ profile so `apply_active_providers()` does not turn it back off.
     incoming.ensure_provider_profiles();
-    incoming.ensure_decision_profile_selectable_when_enabled();
+    // Only auto-switch away from a `local_only` decision profile when the user explicitly
+    // re-enabled SubQ while that profile was already selected; if the user switched TO a
+    // `local_only` profile while SubQ was enabled, keep their selection so `apply_active_providers`
+    // disables SubQ cleanly.
+    let explicitly_enabling_on_existing_profile = !current.decision.enabled
+        && incoming.decision.enabled
+        && incoming.providers.active_decision_id == current.providers.active_decision_id;
+    if explicitly_enabling_on_existing_profile {
+        incoming.ensure_decision_profile_selectable_when_enabled();
+    }
     incoming.apply_active_providers();
 
     if incoming.remote.port < 1024 {
@@ -807,7 +916,12 @@ async fn handle_put_config(
         )
         .await;
     }
-    let runtime_cfg = incoming.with_env_overrides();
+    let live_mode = state.engine.config_snapshot().general.mode;
+    let mode_edited = incoming.general.mode != current.general.mode;
+    let mut runtime_cfg = incoming.with_env_overrides();
+    if !mode_edited {
+        runtime_cfg.general.mode = live_mode;
+    }
     let runtime_report = runtime_cfg.validate(state.cfg_path.clone());
     if !runtime_report.errors.is_empty() {
         return write_json(
@@ -1003,17 +1117,21 @@ async fn handle_run_command(
             .await
         }
         Err(err) => {
+            let msg = err.to_string();
+            if msg == "Device access revoked" {
+                return write_json(stream, 401, &json!({"ok": false, "error": msg})).await;
+            }
             state.record_history(HistoryEntry {
                 id: uuid::Uuid::new_v4().to_string(),
                 timestamp_ms: now_epoch_ms(),
                 source,
                 command: cmd,
-                summary: err.to_string(),
+                summary: msg.clone(),
                 tier_used: "error".to_string(),
                 elapsed_ms: 0,
                 ok: false,
             });
-            write_json(stream, 500, &json!({"ok": false, "error": err.to_string()})).await
+            write_json(stream, 500, &json!({"ok": false, "error": msg})).await
         }
     }
 }
@@ -1166,7 +1284,9 @@ async fn handle_pair_exchange(
     }
     state.pending_disk_revocations.lock().clear();
     state.set_persisted_config(persisted.clone());
-    let runtime_cfg = persisted.with_env_overrides();
+    let live_mode = state.engine.config_snapshot().general.mode;
+    let mut runtime_cfg = persisted.with_env_overrides();
+    runtime_cfg.general.mode = live_mode;
     state.engine.update_config(runtime_cfg.clone());
     state.hooks.on_config_saved(&runtime_cfg);
 
@@ -1204,13 +1324,15 @@ async fn handle_revoke_device(
         return write_json(stream, 404, &json!({"error": "Device not found"})).await;
     }
 
-    // Revoke in-memory immediately, cancel any queued/active runs submitted by this device,
-    // and close any open SSE streams for this device.
-    let runtime_cfg = persisted.with_env_overrides();
+    // Revoke in-memory immediately (linearized with command admission via `revoke_device`),
+    // cancel any queued/active runs submitted by this device, and close any open SSE streams.
+    // Preserve the current live runtime mode (e.g. CLI `--guide` override).
+    let live_mode = state.engine.config_snapshot().general.mode;
+    let mut runtime_cfg = persisted.with_env_overrides();
+    runtime_cfg.general.mode = live_mode;
     if removed_live {
         state.set_persisted_config(persisted.clone());
-        state.engine.update_config(runtime_cfg.clone());
-        let _ = state.engine.cancel_runs_for_device(device_id);
+        let _ = state.engine.revoke_device(device_id, runtime_cfg.clone());
         state.revocation_notify.notify_waiters();
     }
 
@@ -1314,7 +1436,10 @@ async fn handle_toggle_startup(
     }
     state.pending_disk_revocations.lock().clear();
     state.set_persisted_config(persisted.clone());
-    state.engine.update_config(persisted.with_env_overrides());
+    let live_mode = state.engine.config_snapshot().general.mode;
+    let mut runtime_cfg = persisted.with_env_overrides();
+    runtime_cfg.general.mode = live_mode;
+    state.engine.update_config(runtime_cfg);
     write_json(stream, 200, &json!({"ok": true, "enabled": body.enabled})).await
 }
 
@@ -1380,12 +1505,14 @@ async fn handle_sse(
                 }
                 let hud = state.engine.current_hud_state();
                 let cfg = state.engine.config_snapshot();
+                let (in_flight, action_seq) = state.engine.action_state_snapshot();
                 let payload = json!({
                     "phase": hud.phase,
                     "headline": hud.headline,
                     "mode": cfg.general.mode,
                     "busy": state.engine.is_busy(),
-                    "in_flight": state.engine.has_in_flight_action(),
+                    "in_flight": in_flight,
+                    "action_seq": action_seq,
                     "mic_muted": hud.mic_muted,
                     "step": hud.step,
                     "max_steps": hud.max_steps,
@@ -1688,10 +1815,47 @@ mod tests {
         let dev_id = ex["device_id"].as_str().unwrap().to_string();
         let dev_token = ex["token"].as_str().unwrap().to_string();
 
-        // Open raw TCP SSE stream as the paired device
+        // Mint a stream-only SSE token for the paired device; full bearer tokens in `?token=`
+        // MUST be rejected even on `/api/v1/events`, and stream-only tokens MUST be rejected on
+        // general API routes.
+        let r_bad_sse = client
+            .get(format!("{base}/api/v1/events?token={dev_token}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_bad_sse.status(), 401);
+
+        let sse_tok_res: Value = client
+            .post(format!("{base}/api/v1/events/token"))
+            .bearer_auth(&dev_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let sse_token = sse_tok_res["token"].as_str().unwrap().to_string();
+
+        // Stream-only token cannot call general API routes (status/stop/commands).
+        let r_sse_status = client
+            .get(format!("{base}/api/v1/status"))
+            .bearer_auth(&sse_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_sse_status.status(), 401);
+        let r_sse_stop = client
+            .post(format!("{base}/api/v1/stop"))
+            .bearer_auth(&sse_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_sse_stop.status(), 401);
+
+        // Open raw TCP SSE stream using the stream-only token
         let mut sse_stream = TcpStream::connect(addr).await.unwrap();
         let req_bytes =
-            format!("GET /api/v1/events?token={dev_token} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+            format!("GET /api/v1/events?token={sse_token} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
         sse_stream.write_all(req_bytes.as_bytes()).await.unwrap();
         let mut head_buf = vec![0u8; 512];
         let n = tokio::time::timeout(Duration::from_secs(2), sse_stream.read(&mut head_buf))

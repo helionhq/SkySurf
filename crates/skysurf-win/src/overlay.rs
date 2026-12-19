@@ -23,7 +23,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     LoadCursorW, SetCursor, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_EXSTYLE,
     HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_IBEAM, MA_ACTIVATE, MA_NOACTIVATE,
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WM_CHAR,
-    WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCHITTEST, WM_SETCURSOR, WS_EX_NOACTIVATE,
+    WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_SETCURSOR,
+    WS_EX_NOACTIVATE,
 };
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -208,13 +209,23 @@ fn keep_topmost(hwnd: HWND) {
 // HUD pill window
 // =============================================================================================
 
+type ConfirmHitSignature = (u64, Vec<(skysurf_core::HudHitAction, skysurf_core::RectF)>);
+
 pub struct HudWindow {
     pub hwnd: HWND,
     surface: RefCell<Option<LayeredSurface>>,
     hits: RefCell<Vec<HitRegion>>,
-    /// `GetTickCount()` timestamp recorded when `hits` were installed, used to discard
-    /// confirmation clicks whose `GetMessageTime()` predates the currently visible hit regions.
+    /// Confirmation prompt ID + button rectangles last presented, used to advance
+    /// `hits_installed_ms` ONLY when the prompt or hit geometry changes (not on hover repaints).
+    confirm_hit_signature: RefCell<Option<ConfirmHitSignature>>,
+    /// `GetTickCount()` timestamp recorded when confirmation hit regions were installed, used
+    /// to discard confirmation clicks whose `GetMessageTime()` predates (or ties) the render.
     hits_installed_ms: Cell<u32>,
+    /// Current vertical scroll line offset and max range for tall wrapped confirmation cards.
+    confirm_prompt_id: Cell<u64>,
+    confirm_scroll_lines: Cell<usize>,
+    confirm_max_scroll: Cell<usize>,
+    confirm_wheel_accum: Cell<i32>,
     visible: Cell<bool>,
     text_mode: Cell<bool>,
     /// True once initial foreground focus has been acquired for the current text-input session;
@@ -235,7 +246,12 @@ impl HudWindow {
             hwnd,
             surface: RefCell::new(None),
             hits: RefCell::new(Vec::new()),
+            confirm_hit_signature: RefCell::new(None),
             hits_installed_ms: Cell::new(0),
+            confirm_prompt_id: Cell::new(0),
+            confirm_scroll_lines: Cell::new(0),
+            confirm_max_scroll: Cell::new(0),
+            confirm_wheel_accum: Cell::new(0),
             visible: Cell::new(false),
             text_mode: Cell::new(false),
             text_focus_acquired: Cell::new(false),
@@ -267,9 +283,34 @@ impl HudWindow {
         edge_margin_px: i32,
         now_ms: u64,
     ) -> bool {
+        let prompt_id = if state.phase == skysurf_core::HudPhase::Confirming {
+            state.confirm.as_ref().map(|c| c.prompt_id).unwrap_or(0)
+        } else {
+            0
+        };
+        if prompt_id == 0 || prompt_id != self.confirm_prompt_id.get() {
+            self.confirm_prompt_id.set(prompt_id);
+            self.confirm_scroll_lines.set(0);
+            self.confirm_max_scroll.set(0);
+            self.confirm_wheel_accum.set(0);
+        }
+
         let dpi = mon.dpi_scale.max(0.5);
         let max_logical_w = ((mon.work_area.width as f32 / dpi) - 24.0).max(260.0);
-        let out = renderer.render_hud_pill_in_bounds(state, mon.dpi_scale, max_logical_w);
+        let max_logical_h = ((mon.work_area.height as f32 / dpi)
+            - (edge_margin_px.max(0) as f32 + 24.0))
+            .max(120.0);
+        let out = renderer.render_hud_pill_with_bounds(
+            state,
+            mon.dpi_scale,
+            max_logical_w,
+            max_logical_h,
+            self.confirm_scroll_lines.get(),
+        );
+        self.confirm_max_scroll.set(out.max_confirm_scroll);
+        if self.confirm_scroll_lines.get() > out.max_confirm_scroll {
+            self.confirm_scroll_lines.set(out.max_confirm_scroll);
+        }
         let (w, h) = (out.surface.width as i32, out.surface.height as i32);
         if w <= 1 && h <= 1 {
             return self.animate_hide(now_ms);
@@ -311,10 +352,13 @@ impl HudWindow {
         let centered_x = wa.x + (wa.width - w) / 2;
         let max_x = (wa.x + wa.width - w).max(wa.x);
         let base_x = centered_x.clamp(wa.x, max_x);
-        let base_y = match state.position {
+        let base_y_raw = match state.position {
             BarPosition::Top => wa.y + margin - shadow,
             BarPosition::Bottom => wa.y + wa.height - margin - h + shadow,
         };
+        let min_y = wa.y - shadow;
+        let max_y = (wa.y + wa.height - h + shadow).max(min_y);
+        let base_y = base_y_raw.clamp(min_y, max_y);
         self.last_pos
             .set((base_x, base_y, state.position, mon.dpi_scale));
 
@@ -335,8 +379,32 @@ impl HudWindow {
             tracing::debug!("HUD blit failed: {e}");
             return false;
         }
+        // Advance `hits_installed_ms` ONLY when the confirmation prompt identity or its
+        // Allow/Cancel hit geometry actually changed so hover-only or scroll-only repaints
+        // never drop a user's queued click on the same prompt.
+        let confirm_sig = if state.phase == skysurf_core::HudPhase::Confirming {
+            let rects: Vec<(skysurf_core::HudHitAction, skysurf_core::RectF)> = out
+                .hit_regions
+                .iter()
+                .filter(|r| {
+                    matches!(
+                        r.action,
+                        skysurf_core::HudHitAction::AllowConfirm(_)
+                            | skysurf_core::HudHitAction::DenyConfirm(_)
+                    )
+                })
+                .map(|r| (r.action, r.rect))
+                .collect();
+            Some((prompt_id, rects))
+        } else {
+            None
+        };
+        let confirm_changed = *self.confirm_hit_signature.borrow() != confirm_sig;
+        if confirm_changed {
+            *self.confirm_hit_signature.borrow_mut() = confirm_sig;
+            self.hits_installed_ms.set(unsafe { GetTickCount() });
+        }
         *self.hits.borrow_mut() = out.hit_regions;
-        self.hits_installed_ms.set(unsafe { GetTickCount() });
         if !self.visible.get() {
             unsafe {
                 let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
@@ -424,6 +492,11 @@ impl HudWindow {
         self.tracking_mouse.set(false);
         self.surface.borrow_mut().take();
         self.hits.borrow_mut().clear();
+        *self.confirm_hit_signature.borrow_mut() = None;
+        self.confirm_prompt_id.set(0);
+        self.confirm_scroll_lines.set(0);
+        self.confirm_max_scroll.set(0);
+        self.confirm_wheel_accum.set(0);
     }
 
     /// Makes the HUD focusable (and focused) while typing; otherwise it never takes focus.
@@ -566,13 +639,31 @@ pub unsafe extern "system" fn hud_wndproc(
                 let predates_render = is_confirm && {
                     let click_time = GetMessageTime() as u32;
                     let installed = hud.hits_installed_ms.get();
-                    (click_time.wrapping_sub(installed) as i32) < 0
+                    (click_time.wrapping_sub(installed) as i32) <= 0
                 };
                 if !predates_render {
                     ui.shared.emit(ShellEvent::HudHit(action));
                 }
             } else if hud.text_mode.get() {
                 let _ = SetFocus(hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL => {
+            let max_scroll = hud.confirm_max_scroll.get();
+            if max_scroll > 0 {
+                let delta = ((wparam.0 >> 16) as u16) as i16 as i32;
+                let accum = hud.confirm_wheel_accum.get().saturating_add(delta);
+                let notches = -accum / 120;
+                hud.confirm_wheel_accum.set(accum % 120);
+                if notches != 0 {
+                    let cur = hud.confirm_scroll_lines.get() as isize;
+                    let next = (cur + notches as isize * 2).clamp(0, max_scroll as isize) as usize;
+                    if next != hud.confirm_scroll_lines.get() {
+                        hud.confirm_scroll_lines.set(next);
+                        ui.refresh();
+                    }
+                }
             }
             LRESULT(0)
         }

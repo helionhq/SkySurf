@@ -19,7 +19,7 @@ use skysurf_core::{
     ScreenFrame, UiElement, WindowCommand, WindowInfo,
 };
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicIsize, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicIsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
@@ -39,6 +39,15 @@ fn unpack(v: i64) -> (i32, i32) {
     ((v >> 32) as i32, v as i32)
 }
 
+/// Synchronized coordinate context shared between display-change invalidation and capture commits.
+#[derive(Default)]
+pub(crate) struct CoordContext {
+    pub display_epoch: u64,
+    pub active_monitor: Option<(isize, Rect)>,
+    pub active_capture_bounds: Option<Rect>,
+    pub last_capture_epoch: u64,
+}
+
 /// State shared between async callers (agent) and the UI/shell thread.
 pub(crate) struct Shared {
     pub config: RwLock<Config>,
@@ -51,13 +60,8 @@ pub(crate) struct Shared {
     pub hud_dirty: AtomicBool,
     pub overlay_dirty: AtomicBool,
     pub pending_settings: Mutex<Option<(Config, PathBuf)>>,
-    /// Monitor (`HMONITOR`, full monitor bounds) that the overlay and last capture belong to.
-    pub active_monitor: Mutex<Option<(isize, Rect)>>,
-    /// Active physical coordinate bounds (either the full monitor or a zoomed crop committed
-    /// by the current run).
-    pub active_capture_bounds: Mutex<Option<Rect>>,
-    /// Display epoch recorded when `capture_screen` last completed a valid frame.
-    pub last_capture_epoch: AtomicU64,
+    /// Atomically synchronized monitor, active capture bounds, and display-change epoch.
+    pub coord_ctx: Mutex<CoordContext>,
     /// Whether Skysurf's HUD/overlay is currently on screen.
     pub own_ui_visible: Arc<AtomicBool>,
     pub capture: CaptureWorker,
@@ -95,9 +99,19 @@ impl Shared {
         }
     }
 
+    /// Atomically advances the display-change epoch and clears stale monitor/capture bounds
+    /// under `coord_ctx`, serializing with `commit_capture_bounds_for_epoch`.
+    pub fn invalidate_display_geometry(&self) {
+        let mut ctx = self.coord_ctx.lock();
+        self.capture.notify_display_change();
+        ctx.display_epoch = self.capture.current_display_epoch();
+        ctx.active_monitor = None;
+        ctx.active_capture_bounds = None;
+    }
+
     /// Monitor handle + full bounds for HUD/overlay placement (last committed, else active now).
     pub fn coord_monitor(&self) -> (isize, Rect) {
-        if let Some(m) = *self.active_monitor.lock() {
+        if let Some(m) = self.coord_ctx.lock().active_monitor {
             return m;
         }
         let h = capture::active_monitor_handle();
@@ -107,10 +121,16 @@ impl Shared {
     /// Physical coordinate bounds for `0..1000` input mapping (active zoomed crop if set,
     /// otherwise the committed/live monitor bounds).
     pub fn coord_bounds(&self) -> Rect {
-        if let Some(b) = *self.active_capture_bounds.lock() {
+        let ctx = self.coord_ctx.lock();
+        if let Some(b) = ctx.active_capture_bounds {
             return b;
         }
-        self.coord_monitor().1
+        if let Some((_, m)) = ctx.active_monitor {
+            return m;
+        }
+        drop(ctx);
+        let h = capture::active_monitor_handle();
+        capture::monitor_info(h).bounds
     }
 
     fn mapper(&self) -> CoordMapper {
@@ -180,9 +200,12 @@ impl WinPlatformBackend {
             hud_dirty: AtomicBool::new(false),
             overlay_dirty: AtomicBool::new(false),
             pending_settings: Mutex::new(None),
-            active_monitor: Mutex::new(None),
-            active_capture_bounds: Mutex::new(None),
-            last_capture_epoch: AtomicU64::new(0),
+            coord_ctx: Mutex::new(CoordContext {
+                display_epoch: capture_worker.current_display_epoch(),
+                active_monitor: None,
+                active_capture_bounds: None,
+                last_capture_epoch: 0,
+            }),
             own_ui_visible,
             capture: capture_worker,
             uia: UiaWorker::new(),
@@ -424,6 +447,11 @@ impl WinPlatformBackend {
         let saved = os_actions::get_clipboard().ok();
         let staged_seq = os_actions::set_clipboard_returning_seq(hwnd_from(owner_raw), text)?;
         tokio::time::sleep(Duration::from_millis(30)).await;
+        // Verify our staged text is still the current clipboard entry before pasting so a
+        // concurrent user copy during the wait is never accidentally pasted or overwritten.
+        if os_actions::clipboard_sequence_number() != staged_seq {
+            bail!("Clipboard changed before paste; aborted to avoid pasting different content");
+        }
         let res = if self.shared.is_action_cancelled() {
             Err(anyhow!("Action cancelled"))
         } else {
@@ -454,15 +482,15 @@ impl PlatformBackend for WinPlatformBackend {
         region: Option<[f32; 4]>,
     ) -> Result<ScreenFrame> {
         let sh = &self.shared;
-        let display_epoch = sh.capture.current_display_epoch();
+        let display_epoch = sh.coord_ctx.lock().display_epoch;
         let hmon = capture::active_monitor_handle();
         let bounds = capture::monitor_info(hmon).bounds;
-        if sh.capture.current_display_epoch() != display_epoch {
+        if sh.coord_ctx.lock().display_epoch != display_epoch {
             bail!("display layout changed while reading monitor bounds");
         }
         // Do NOT mutate active_monitor here: a cancelled run's recapture must not overwrite
         // the monitor used by a replacement run. The engine commits accepted capture bounds
-        // via `commit_capture_bounds`.
+        // via `commit_capture_bounds_for_epoch`.
         let frame = sh
             .capture
             .capture(CaptureParams {
@@ -474,11 +502,13 @@ impl PlatformBackend for WinPlatformBackend {
                 region,
             })
             .await?;
-        if sh.capture.current_display_epoch() != display_epoch {
-            bail!("display layout changed while screenshot was in flight");
+        {
+            let mut ctx = sh.coord_ctx.lock();
+            if ctx.display_epoch != display_epoch {
+                bail!("display layout changed while screenshot was in flight");
+            }
+            ctx.last_capture_epoch = display_epoch;
         }
-        sh.last_capture_epoch
-            .store(display_epoch, Ordering::Release);
         Ok(frame)
     }
 
@@ -702,15 +732,21 @@ impl PlatformBackend for WinPlatformBackend {
     }
 
     fn update_hud(&self, state: HudState) {
-        if !matches!(
-            state.phase,
-            HudPhase::Routing | HudPhase::Thinking | HudPhase::Acting | HudPhase::Confirming
-        ) {
-            // Task idle: forget the last agent pointer position so user mouse use between
-            // tasks is never mistaken for an override.
-            self.shared.last_agent_pos.store(NO_POS, Ordering::Release);
+        {
+            let mut hud = self.shared.hud.lock();
+            if state.revision != 0 && state.revision < hud.revision {
+                return;
+            }
+            if !matches!(
+                state.phase,
+                HudPhase::Routing | HudPhase::Thinking | HudPhase::Acting | HudPhase::Confirming
+            ) {
+                // Task idle: forget the last agent pointer position so user mouse use between
+                // tasks is never mistaken for an override.
+                self.shared.last_agent_pos.store(NO_POS, Ordering::Release);
+            }
+            *hud = state;
         }
-        *self.shared.hud.lock() = state;
         self.shared.notify_hud();
     }
 
@@ -783,19 +819,27 @@ impl PlatformBackend for WinPlatformBackend {
 
     fn reset_coord_context(&self) {
         self.shared.last_agent_pos.store(NO_POS, Ordering::Release);
-        *self.shared.active_monitor.lock() = None;
-        *self.shared.active_capture_bounds.lock() = None;
+        let mut ctx = self.shared.coord_ctx.lock();
+        ctx.active_monitor = None;
+        ctx.active_capture_bounds = None;
     }
 
-    fn commit_capture_bounds(&self, bounds: Rect) {
-        // Ignore stale bounds if a display layout change occurred since the capture completed.
-        let live_epoch = self.shared.capture.current_display_epoch();
-        if self.shared.last_capture_epoch.load(Ordering::Acquire) != live_epoch {
-            return;
-        }
+    fn commit_capture_bounds(&self, bounds: Rect) -> bool {
+        let epoch = self.shared.coord_ctx.lock().last_capture_epoch;
+        self.commit_capture_bounds_for_epoch(bounds, epoch)
+    }
+
+    fn commit_capture_bounds_for_epoch(&self, bounds: Rect, expected_epoch: u64) -> bool {
         let hmon = capture::monitor_handle_for_rect(bounds);
         let mon_bounds = capture::monitor_info(hmon).bounds;
-        *self.shared.active_monitor.lock() = Some((hmon, mon_bounds));
-        *self.shared.active_capture_bounds.lock() = Some(bounds);
+        // Atomically verify the display epoch and publish both monitor and capture bounds
+        // under `coord_ctx` so display-change invalidation cannot race with publication.
+        let mut ctx = self.shared.coord_ctx.lock();
+        if ctx.display_epoch != expected_epoch {
+            return false;
+        }
+        ctx.active_monitor = Some((hmon, mon_bounds));
+        ctx.active_capture_bounds = Some(bounds);
+        true
     }
 }
