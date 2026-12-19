@@ -56,14 +56,14 @@ No Electron. No Python backend. No bundled Chromium. One self-contained native `
 
 ## Remote / Mobile Companion API
 
-Enable **Run Control Server on Startup** and **Allow LAN Connections** in **Skysurf App -> Devices & Remote**, then click **Generate Pairing Code**:
+Enable **Run Control Server on Startup** in **Skysurf App -> Devices & Remote**, then click **Generate Pairing Code**. For security, the embedded HTTP control server binds strictly to loopback (`127.0.0.1`) so pairing credentials, bearer tokens, and desktop control traffic are never transmitted over plain HTTP on a LAN. To reach it from a mobile app or second computer, expose the local port through an encrypted tunnel (Tailscale, SSH port forwarding, or a local TLS reverse proxy):
 
 - `GET /api/v1/health`: Unauthenticated device name & version probe.
 - `POST /api/v1/pair/exchange`: Exchanges a single-use 6-digit code (5-minute TTL, brute-force protected) for a 256-bit Bearer token (stored only as SHA-256 hash on the desktop).
 - `GET /api/v1/status`: Live mode, HUD phase, active providers, and recent activity (requires Bearer token).
-- `POST /api/v1/commands`: Dispatch a command to this desktop (`{"command":"...","mode":"drive"}`).
-- `POST /api/v1/stop`: Remote emergency interrupt.
-- `GET /api/v1/events`: Server-Sent Events (SSE) live HUD stream.
+- `POST /api/v1/commands`: Dispatch a command to this desktop (`{"command":"...","mode":"drive"}`) with per-command mode isolation.
+- `POST /api/v1/stop`: Remote emergency interrupt (reports `cancellation_requested`, `stopped`, and `in_flight`).
+- `GET /api/v1/events`: Server-Sent Events (SSE) live HUD stream (closes immediately if the paired device is revoked).
 
 Paired remote tokens can only query status, stream events, send commands, and trigger stop. They cannot read or modify desktop API keys or pairing settings.
 

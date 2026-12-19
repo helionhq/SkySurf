@@ -1,0 +1,105 @@
+# Skysurf Configuration
+# Copy to %APPDATA%\Skysurf\config.toml (or place as skysurf.toml next to skysurf.exe for portable mode).
+# Environment variables always override blank/unset keys:
+#   AI_GATEWAY_API_KEY, ASSEMBLYAI_API_KEY, SUBQ_API_KEY (EXPLABS_API_KEY also supported)
+
+[general]
+# Default operating mode: "drive" (autonomous control), "guide" (on-screen annotations only), "dry_run" (plan only)
+mode = "drive"
+# Maximum agent planning steps per command
+max_steps = 16
+# Automatically pause if you physically move the mouse while Skysurf is driving
+pause_on_user_mouse_override = true
+# Distance in pixels of unexpected physical mouse movement to trigger override pause
+user_override_threshold_px = 45
+# Start Skysurf automatically when signing into Windows
+start_on_login = false
+
+[hotkeys]
+# Toggle Skysurf bar and continuous voice session ON / OFF
+voice_toggle = "Alt+Space"
+# Open floating HUD bar directly in text command mode
+text_input = "Ctrl+Alt+Space"
+# Double-tap Escape within this many milliseconds to immediately abort any active task
+emergency_double_esc_ms = 400
+
+[hud]
+# Floating HUD bar anchor: "top" or "bottom"
+bar_position = "top"
+# Vertical offset from screen edge in logical pixels
+edge_margin_px = 14
+# Show Skysurf's animated visual cursor, click ripples, and action tags
+show_agent_cursor = true
+# Smooth cursor glide speed in milliseconds (0 = instant jump)
+cursor_glide_ms = 170
+# Default duration in ms for on-screen annotations before auto-fading (0 = stay until cleared)
+annotation_ttl_ms = 15000
+
+[llm]
+# Vercel AI Gateway ($5 Token Pass) OpenAI-compatible endpoint
+base_url = "https://ai-gateway.vercel.sh/v1"
+# Set here or via AI_GATEWAY_API_KEY environment variable
+api_key = ""
+# Primary vision + parallel tool-calling model:
+#   "deepseek/deepseek-v4.1-flash-1214"      (Vercel AI Gateway Token Pass, Vision + Parallel Tools, default)
+#   "deepseek/deepseek-v4.1-flash-1214-fast" (Vercel AI Gateway, Higher-Throughput Vision)
+#   "deepseek-v4.1-flash-1214"               (if using Experiential Labs gateway)
+model = "deepseek/deepseek-v4.1-flash-1214"
+# Fallback vision model automatically used if `model` is text-only and a screenshot is required
+vision_fallback_model = "deepseek/deepseek-v4.1-flash-1214"
+# Reasoning effort: "none" (fastest), "low" (fast + sharp grounding), "high"
+reasoning_effort = "low"
+# Max tokens per model response
+max_tokens = 1400
+# Request timeout in seconds
+timeout_secs = 45
+# Maximum screenshot dimension (longest edge) sent to vision model for speed & low bandwidth
+screenshot_max_dim = 1280
+# JPEG quality (1-100); 72 gives ~50-90KB crisp UI screenshots
+screenshot_jpeg_quality = 72
+
+[decision]
+# SubQ Snap 1.3 Decision Model (https://api.subq.ai/v1/systemone)
+enabled = true
+base_url = "https://api.subq.ai/v1"
+# Set here or via SUBQ_API_KEY environment variable
+api_key = ""
+model = "subq-snap-1.3"
+# Minimum confidence (0.0-1.0) to trust SubQ fast-command routing without invoking the LLM
+fast_route_confidence = 0.72
+# Use SubQ Snap 1.3 as a real-time safety gate on sensitive/destructive actions
+safety_gate_enabled = true
+# Use SubQ Snap 1.3 to verify goal completion visually after multi-step batches
+verify_completion = false
+timeout_secs = 15
+
+[voice]
+# AssemblyAI Streaming v3 Real-Time Speech-to-Text
+# Regions: "global" (auto-nearest), "us", "eu"
+region = "global"
+# Set here or via ASSEMBLYAI_API_KEY environment variable
+api_key = ""
+# Streaming model: "assemblyai-stt-3-7-realtime-agent" (barge-in + turn detection) or "universal-3-6-pro"
+speech_model = "assemblyai-stt-3-7-realtime-agent"
+# Sample rate in Hz (AssemblyAI v3 default is 16000)
+sample_rate = 16000
+# Enable automatic punctuation & capitalization on final turns
+format_turns = true
+# Enable speaking while Skysurf is acting to interrupt / redirect mid-task
+barge_in = true
+# Custom dictionary / keyterms boosted by AssemblyAI Streaming v3 (up to 100 terms, max 50 chars each)
+dictionary = []
+
+[remote]
+# Start the local control API server automatically on startup
+enabled = false
+# Reserved for future TLS-authenticated LAN companion access (loopback-only over plain HTTP)
+bind_lan = false
+port = 47821
+device_name = "My Windows Laptop"
+
+[safety]
+# Always require confirmation before destructive shell commands, file deletions, payments, or sending messages
+require_confirm_high_risk = true
+# Allow the agent to invoke PowerShell/CMD commands (always safety-gated)
+allow_shell_tool = true
