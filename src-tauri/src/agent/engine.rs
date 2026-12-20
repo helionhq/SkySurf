@@ -60,7 +60,6 @@ pub trait EventSink: Send + Sync {
 pub enum Submitted {
     Started(u64),
     Interjected,
-    Stopped,
     Ignored,
 }
 
@@ -90,31 +89,6 @@ pub struct Engine {
     generation: AtomicU64,
 }
 
-/// Utterances that hard-stop a running task right away. Only a whole utterance that is
-/// unmistakably "stop" counts; anything longer or ambiguous ("stop the music", "wait",
-/// "pause the video") goes to the model like any other mid-task message.
-const STOP_PHRASES: &[&str] = &[
-    "stop",
-    "stop it",
-    "stop that",
-    "stop stop",
-    "stop stop stop",
-    "cancel",
-    "cancel that",
-    "cancel it",
-    "abort",
-    "never mind",
-    "nevermind",
-    "forget it",
-    "ok stop",
-    "okay stop",
-    "hey stop",
-    "please stop",
-    "stop please",
-    "skysurf stop",
-    "stop skysurf",
-];
-
 const FILLERS: &[&str] = &[
     "uh", "um", "hmm", "mm", "mhm", "ah", "oh", "huh", "er", "so", "and", "the", "like", "okay",
     "ok", "yeah", "right", "hm",
@@ -134,11 +108,6 @@ pub fn normalize(text: &str) -> String {
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
-}
-
-pub fn is_stop_phrase(text: &str) -> bool {
-    let n = normalize(text);
-    STOP_PHRASES.contains(&n.as_str())
 }
 
 fn is_filler(text: &str) -> bool {
@@ -201,10 +170,6 @@ impl Engine {
         }
         let mut running = self.running.lock();
         if let Some(r) = running.as_ref() {
-            if is_stop_phrase(&text) {
-                r.cancel.cancel();
-                return Submitted::Stopped;
-            }
             if source == "voice" && is_filler(&text) {
                 return Submitted::Ignored;
             }
@@ -214,9 +179,7 @@ impl Engine {
         }
         if source == "voice" {
             let asked_question = self.last_summary.lock().trim_end().ends_with('?');
-            if STOP_PHRASES.contains(&normalize(&text).as_str())
-                || (is_filler(&text) && !asked_question)
-            {
+            if is_filler(&text) && !asked_question {
                 return Submitted::Ignored;
             }
         }
@@ -681,18 +644,6 @@ fn short_note(s: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn stop_phrases() {
-        assert!(is_stop_phrase("Stop!"));
-        assert!(is_stop_phrase("okay, stop."));
-        assert!(is_stop_phrase("Stop, stop."));
-        assert!(!is_stop_phrase("stop the music"));
-        assert!(!is_stop_phrase("pause the video"));
-        assert!(!is_stop_phrase("wait"));
-        assert!(!is_stop_phrase("don't stop until it's done"));
-        assert!(!is_stop_phrase("open settings"));
-    }
 
     #[test]
     fn fillers() {

@@ -334,7 +334,6 @@ fn run_command(app: AppHandle, text: String, source: String) -> String {
     match outcome {
         Submitted::Started(_) => "started",
         Submitted::Interjected => "interjected",
-        Submitted::Stopped => "stopped",
         Submitted::Ignored => "ignored",
     }
     .to_string()
