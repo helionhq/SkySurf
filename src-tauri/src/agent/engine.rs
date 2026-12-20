@@ -90,30 +90,29 @@ pub struct Engine {
     generation: AtomicU64,
 }
 
+/// Utterances that hard-stop a running task right away. Only a whole utterance that is
+/// unmistakably "stop" counts; anything longer or ambiguous ("stop the music", "wait",
+/// "pause the video") goes to the model like any other mid-task message.
 const STOP_PHRASES: &[&str] = &[
     "stop",
     "stop it",
     "stop that",
     "stop stop",
+    "stop stop stop",
     "cancel",
     "cancel that",
+    "cancel it",
+    "abort",
     "never mind",
     "nevermind",
-    "abort",
-    "hold on",
-    "wait",
-    "wait wait",
-    "pause",
-    "quit",
+    "forget it",
     "ok stop",
     "okay stop",
     "hey stop",
-    "skysurf stop",
-    "stop skysurf",
     "please stop",
     "stop please",
-    "cancel it",
-    "forget it",
+    "skysurf stop",
+    "stop skysurf",
 ];
 
 const FILLERS: &[&str] = &[
@@ -139,7 +138,7 @@ pub fn normalize(text: &str) -> String {
 
 pub fn is_stop_phrase(text: &str) -> bool {
     let n = normalize(text);
-    STOP_PHRASES.contains(&n.as_str()) || (n.starts_with("stop ") && n.split(' ').count() <= 3)
+    STOP_PHRASES.contains(&n.as_str())
 }
 
 fn is_filler(text: &str) -> bool {
@@ -687,10 +686,11 @@ mod tests {
     fn stop_phrases() {
         assert!(is_stop_phrase("Stop!"));
         assert!(is_stop_phrase("okay, stop."));
-        assert!(is_stop_phrase("stop the music"));
-        assert!(!is_stop_phrase(
-            "stop the music playing in spotify now please"
-        ));
+        assert!(is_stop_phrase("Stop, stop."));
+        assert!(!is_stop_phrase("stop the music"));
+        assert!(!is_stop_phrase("pause the video"));
+        assert!(!is_stop_phrase("wait"));
+        assert!(!is_stop_phrase("don't stop until it's done"));
         assert!(!is_stop_phrase("open settings"));
     }
 
